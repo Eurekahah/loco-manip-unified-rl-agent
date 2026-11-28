@@ -21,6 +21,7 @@ import rl_training.tasks.manager_based.locomotion.velocity.mdp as mdp
 from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
 from isaaclab.markers.config import FRAME_MARKER_CFG, GREEN_ARROW_X_MARKER_CFG, BLUE_ARROW_X_MARKER_CFG
 from .utils import compute_base_height_rel_to_feet
+from .command_utils import apply_near_zero_command_deadband
 
 
 if TYPE_CHECKING:
@@ -211,6 +212,18 @@ class UniformThresholdVelocityCommand(mdp.UniformVelocityCommand):
 
         small_xy = torch.norm(self.vel_command_b[env_ids, :2], dim=1) <= self.cfg.min_command_lin_xy
         self.vel_command_b[env_ids[small_xy], :2] = 0.0
+
+        # 近零命令死区：xy 与 yaw 同时低于阈值时整条命令置零，并标成 standing。
+        # 默认 0.0 = 完全保持旧行为；只有显式打开的任务（M20 Standstill）才生效。
+        apply_near_zero_command_deadband(
+            vel_command_b=self.vel_command_b,
+            is_standing_env=self.is_standing_env,
+            is_heading_env=self.is_heading_env,
+            command_category=self.command_category,
+            category_zero=self.CATEGORY_ZERO,
+            env_ids=env_ids,
+            deadband=float(getattr(self.cfg, "near_zero_cmd_deadband", 0.0)),
+        )
     
     def _update_metrics(self):
         super()._update_metrics()
@@ -237,6 +250,9 @@ class UniformThresholdVelocityCommandCfg(mdp.UniformVelocityCommandCfg):
 
     min_command_lin_xy: float = 0.1
     """Norm threshold below which a sampled planar velocity is treated as zero."""
+
+    near_zero_cmd_deadband: float = 0.0
+    """``||cmd_xy||`` 与 ``|cmd_z|`` 同时低于该值时，把整条命令置零（0 = 关闭）。"""
 
 def cart2sphere(xyz: torch.Tensor) -> torch.Tensor:
     """

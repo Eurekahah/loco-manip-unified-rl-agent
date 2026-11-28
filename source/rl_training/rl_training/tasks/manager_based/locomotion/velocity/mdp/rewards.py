@@ -969,6 +969,206 @@ def stand_still_wheel_vel_l2(
     return wheel_vel_sq * is_standing * gate
 
 
+def _standstill_mask(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    command_threshold: float,
+    yaw_command_threshold: float | None,
+) -> torch.Tensor:
+    """零命令门控：``|cmd_xy| < command_threshold``（可选再加 ``|wz| < yaw_threshold``）。
+
+    统一用 ``float`` 掩码，方便直接乘到奖励上；所有静止项共用这一套判据，
+    避免同一批奖励对“零命令”的定义不一致。
+    """
+    cmd = env.command_manager.get_command(command_name)
+    mask = torch.linalg.norm(cmd[:, :2], dim=1) < float(command_threshold)
+    if yaw_command_threshold is not None:
+        mask = mask & (torch.abs(cmd[:, 2]) < float(yaw_command_threshold))
+    return mask.float()
+
+
+def stand_still_wheel_common_vel_l2(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    command_threshold: float = 0.1,
+    yaw_command_threshold: float | None = 0.1,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot", joint_names=".*_wheel_joint"),
+    slope_gate_rad: float = 0.0,
+    feet_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names=".*wheel"),
+) -> torch.Tensor:
+    """零速命令下只惩罚**四轮共模转速**（同向滚动），不惩罚前后轮反向对锁。
+
+    为什么不用 ``stand_still_wheel_vel_l2`` 代替
+    ------------------------------------------
+    后者惩罚 ``Σω²``：AS2W 的对锁静止恰恰靠“前后轮反向持续出力”，四轮 ω 的
+    平方和并不小（实测前 +、后 −），加大权重会把这种**必要的差动**一起压掉。
+    本项只取 ``common = mean(ω_wheel)``，对 ``[+a, +a, -a, -a]`` 这种对锁
+    恒为 0；对 M20 当前 ``common ≈ -0.6 rad/s`` 的匀速前滚则直接给压力。
+
+    Returns:
+        ``mean(ω_wheel)² · 1[零命令] · slope_gate``
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    wheel_vel = asset.data.joint_vel[:, asset_cfg.joint_ids]
+    common = wheel_vel.mean(dim=1)
+    is_standing = _standstill_mask(env, command_name, command_threshold, yaw_command_threshold)
+    gate = slope_gate(env, asset, slope_gate_rad, feet_cfg)
+    return torch.square(common) * is_standing * gate
+
+
+def stand_still_vel_l1_deadband(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    command_threshold: float = 0.1,
+    yaw_command_threshold: float | None = 0.1,
+    deadband: float = 0.01,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    slope_gate_rad: float = 0.0,
+    feet_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names=".*wheel"),
+    lpf_tau: float = 0.0,
+    filter_key: str | None = None,
+) -> torch.Tensor:
+    """零速命令下用 **L1 + 死区** 惩罚底盘残余线速度。
+
+    为什么需要它
+    ------------
+    ``stand_still_vel_l2`` 在 0.05 m/s 处的奖励差只有 ``-2·0.05² ≈ -0.005/s``，
+    相对总回报（~1.9/s）不到 0.5%，PPO 几乎感觉不到。L1 在整段区间给出恒定
+    斜率：``max(|v_xy| - deadband, 0)`` 在 0.05 m/s 处仍有 0.04 的原始值，
+    乘以 -0.5 后约 -0.02/s，比二次型大 4 倍且不会被“抹平”。
+
+    Args:
+        deadband: 认为“已经足够静止”的速度阈值（m/s），默认 0.01。
+        lpf_tau: >0 时对 ``v_xy`` 做一阶低通（时间常数，秒），专门抓“慢而持续”
+            的滚动；默认 0 = 不做低通（与 A/B 的 B2 一致）。
+        filter_key: 同一 env 内挂多个本项时用于区分低通状态。默认由命令名生成。
+
+    Returns:
+        ``max(|v_xy| - deadband, 0) · 1[零命令] · slope_gate``
+    """
+    asset: RigidObject = env.scene[asset_cfg.name]
+    vel_xy = asset.data.root_lin_vel_b[:, :2]
+    if lpf_tau is not None and float(lpf_tau) > 0.0:
+        dt = float(getattr(env, "step_dt", 0.02))
+        alpha = float(torch.exp(torch.tensor(-dt / float(lpf_tau))))
+        key = filter_key or f"stand_still_vel_l1_deadband::{command_name}"
+        state = getattr(env, "_stand_still_vel_lpf", None)
+        if state is None:
+            state = {}
+            env._stand_still_vel_lpf = state
+        prev = state.get(key)
+        if prev is None or prev.shape != vel_xy.shape:
+            prev = torch.zeros_like(vel_xy)
+        vel_filt = alpha * prev + (1.0 - alpha) * vel_xy
+        reset_mask = getattr(env, "episode_length_buf", None)
+        if reset_mask is not None:
+            reset_mask = reset_mask <= 1
+            vel_filt[reset_mask] = vel_xy[reset_mask]
+        state[key] = vel_filt.detach()
+        vel_xy = vel_filt
+
+    speed_err = torch.clamp(torch.linalg.norm(vel_xy, dim=1) - float(deadband), min=0.0)
+    is_standing = _standstill_mask(env, command_name, command_threshold, yaw_command_threshold)
+    gate = slope_gate(env, asset, slope_gate_rad, feet_cfg)
+    return speed_err * is_standing * gate
+
+
+def stand_still_displacement_l1(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    command_threshold: float = 0.1,
+    yaw_command_threshold: float | None = 0.1,
+    deadband: float = 0.005,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    state_key: str | None = None,
+) -> torch.Tensor:
+    """零速命令下直接惩罚相对“进入零命令时位置”的净位移（L1）。
+
+    锚点只在**命令进入全零的那一步**写入；命令离开零区间后不更新，直到下一次
+    重新进入零区间才重锚。这样同一个持续零命令段内的缓慢漂移会被累计，而不是
+    像逐步速度惩罚那样被“来回振荡”抵消。
+
+    注意：它可能被“来回振荡但净位移小”骗过，所以建议与
+    ``stand_still_vel_l1_deadband``（可开低通）一起用。
+
+    Returns:
+        ``max(|p_xy - anchor_xy| - deadband, 0) · 1[零命令]``
+    """
+    asset: RigidObject = env.scene[asset_cfg.name]
+    pos_xy = asset.data.root_pos_w[:, :2]
+    standing = _standstill_mask(env, command_name, command_threshold, yaw_command_threshold).bool()
+
+    key = state_key or f"stand_still_displacement_l1::{command_name}"
+    state = getattr(env, "_stand_still_displacement_state", None)
+    if state is None:
+        state = {}
+        env._stand_still_displacement_state = state
+    entry = state.get(key)
+    if entry is None or entry["anchor"].shape != pos_xy.shape:
+        entry = {
+            "anchor": pos_xy.clone(),
+            "prev_standing": torch.zeros_like(standing),
+        }
+        state[key] = entry
+
+    reset_mask = getattr(env, "episode_length_buf", None)
+    if reset_mask is not None:
+        reset_mask = reset_mask <= 1
+    else:
+        reset_mask = torch.zeros_like(standing)
+    entered_zero = standing & ((~entry["prev_standing"]) | reset_mask)
+    entry["anchor"][entered_zero] = pos_xy[entered_zero]
+    entry["prev_standing"] = standing.clone()
+
+    disp = torch.linalg.norm(pos_xy - entry["anchor"], dim=1)
+    err = torch.clamp(disp - float(deadband), min=0.0)
+    return err * standing.float()
+
+
+def stand_still_wheel_diff_vel_l2(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    command_threshold: float = 0.1,
+    yaw_command_threshold: float | None = 0.1,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot", joint_names=".*_wheel_joint"),
+    slope_gate_rad: float = 0.0,
+    feet_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names=".*wheel"),
+) -> torch.Tensor:
+    """可选的**差动轮速**惩罚（默认关闭）。
+
+    与 common-mode 项互补：这一项惩罚 ``Σ(ω_i - mean(ω))²``。只在“对锁导致轮子
+    抖动/打滑过大”时 A/B 开启；**不要**默认加到 AS2W 上，它会压掉对锁所需的
+    前后轮反向差动。
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    wheel_vel = asset.data.joint_vel[:, asset_cfg.joint_ids]
+    diff = wheel_vel - wheel_vel.mean(dim=1, keepdim=True)
+    is_standing = _standstill_mask(env, command_name, command_threshold, yaw_command_threshold)
+    gate = slope_gate(env, asset, slope_gate_rad, feet_cfg)
+    return torch.sum(torch.square(diff), dim=1) * is_standing * gate
+
+
+def stand_still_wheel_torque_l2(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    command_threshold: float = 0.1,
+    yaw_command_threshold: float | None = 0.1,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot", joint_names=".*_wheel_joint"),
+    slope_gate_rad: float = 0.0,
+    feet_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names=".*wheel"),
+) -> torch.Tensor:
+    """可选的**轮力矩**惩罚（默认关闭）。
+
+    对锁静止靠的就是前后轮持续反向力矩，所以**不要**默认开启；仅在实机轮电机
+    过热/力矩超限时做 A/B。
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    torque = asset.data.applied_torque[:, asset_cfg.joint_ids]
+    is_standing = _standstill_mask(env, command_name, command_threshold, yaw_command_threshold)
+    gate = slope_gate(env, asset, slope_gate_rad, feet_cfg)
+    return torch.sum(torch.square(torque), dim=1) * is_standing * gate
+
+
 # ============================================================================
 # 关节镜像惩罚（带符号约定）
 # ============================================================================

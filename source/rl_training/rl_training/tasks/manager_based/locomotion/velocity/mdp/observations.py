@@ -19,6 +19,24 @@ if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv, ManagerBasedRLEnv
 
 
+def standstill_cmd_mask(
+    env: ManagerBasedRLEnv,
+    command_name: str = "base_velocity",
+    command_threshold: float = 0.1,
+    yaw_command_threshold: float = 0.1,
+) -> torch.Tensor:
+    """(N, 1) 零命令掩码：``||cmd_xy|| < thr and |cmd_z| < yaw_thr``。
+
+    专门给“零命令参考策略锚定”用：它只作为额外观测组进入 rollout storage，
+    不进入 policy / critic 输入，因此不改变策略网络的维度或旧 checkpoint 兼容性。
+    """
+    cmd = env.command_manager.get_command(command_name)
+    mask = (torch.linalg.norm(cmd[:, :2], dim=1) < float(command_threshold)) & (
+        torch.abs(cmd[:, 2]) < float(yaw_command_threshold)
+    )
+    return mask.float().unsqueeze(-1)
+
+
 def joint_pos_rel_without_wheel(
     env: ManagerBasedEnv,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
