@@ -46,3 +46,27 @@ gym.register(
         "env_cfg_entry_point": f"{__name__}.stand_env_cfg:AS2WPiperXStandEnvCfg",
     },
 )
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-StandstillAnchor-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.low_level.env_cfg:AS2WPiperXFlatEnvCfg_StandstillAnchor",
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXStandstillAnchorPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-StandstillAnchor-play-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.low_level.env_cfg:AS2WPiperXFlatEnvCfg_StandstillAnchor_PLAY",
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXStandstillAnchorPPORunnerCfg"
+        ),
+    },
+)

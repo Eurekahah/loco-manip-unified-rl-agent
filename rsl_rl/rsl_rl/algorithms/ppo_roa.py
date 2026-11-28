@@ -22,6 +22,9 @@
 
 from __future__ import annotations
 
+import copy
+import os
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -69,6 +72,10 @@ class PPORoA(PPO):
         # Teacher 锚点（P1-6）：>0 时把 `MSE(decoder(z_priv), x_priv)` 加进 PPO 总损失。
         # 0 = 关闭（旧臂行为逐位不变）。注意：这是参考实现里没有的补强，见 DEF-069。
         teacher_recon_coef: float = 0.0,
+        # 零命令参考策略锚定：只对 zero-command 样本加 MSE(pi_theta, pi_ref)。
+        standstill_anchor_coef: float = 0.0,
+        standstill_anchor_policy_path: str | None = None,
+        standstill_anchor_group: str = "anchor",
     ) -> None:
         """Initialize PPO with the additional ROA/RMA latent-regularization loss.
 
@@ -130,11 +137,64 @@ class PPORoA(PPO):
         self._jac_gen = torch.Generator(device="cpu")
         self._jac_gen.manual_seed(0)
 
+        # ---- 零命令参考策略锚定（AS2W 保护性微调用）----------------------------
+        # 参考策略必须是同一 ActorCriticHistory 架构的训练 checkpoint（model_*.pt）。
+        # 只做 forward，不加入 optimizer；它是 frozen target。
+        self.standstill_anchor_coef = float(standstill_anchor_coef)
+        self.standstill_anchor_group = str(standstill_anchor_group)
+        self.reference_policy: ActorCriticHistory | None = None
+        if self.standstill_anchor_coef > 0.0:
+            if not standstill_anchor_policy_path:
+                raise ValueError(
+                    "standstill_anchor_coef>0 但未提供 standstill_anchor_policy_path"
+                )
+            ref_path = os.path.abspath(str(standstill_anchor_policy_path))
+            if not os.path.isfile(ref_path):
+                raise FileNotFoundError(
+                    f"standstill anchor 参考策略不存在：{ref_path}"
+                )
+            ref_obj = torch.load(ref_path, map_location=self.device, weights_only=False)
+            if not (isinstance(ref_obj, dict) and "model_state_dict" in ref_obj):
+                raise ValueError(
+                    "standstill_anchor_policy_path 必须是训练 checkpoint（含 model_state_dict），"
+                    f"收到 {type(ref_obj).__name__}。不要用 exported_deploy/policy.pt（TorchScript）。"
+                )
+            ref_policy = copy.deepcopy(self.policy)
+            ref_policy.load_state_dict(ref_obj["model_state_dict"])
+            ref_policy.to(self.device).eval()
+            for p in ref_policy.parameters():
+                p.requires_grad_(False)
+            self.reference_policy = ref_policy
+            print(
+                f"[standstill-anchor] loaded reference policy: {ref_path} "
+                f"(coef={self.standstill_anchor_coef})"
+            )
+
     def _get_constraint_coef(self) -> float:
         """Old-style delayed linear ramp: stage = clip((counter - delay) / ramp, 0, 1)."""
         start_coef, end_coef, delay, ramp = self.constraint_coef_schedule
         stage = min(max((self.counter - delay) / max(ramp, 1), 0.0), 1.0)
         return start_coef + stage * (end_coef - start_coef)
+
+    def _standstill_anchor_loss(self, obs_batch: TensorDict) -> torch.Tensor:
+        """零命令样本上的 ``MSE(pi_theta(.|o,h), pi_ref(.|o,h))``。
+
+        两侧都用 ``act_inference``（部署态：policy_obs + history encoder），
+        参考策略在 ``__init__`` 里已经 eval + requires_grad=False。
+        没有零命令样本时返回 0（不产生梯度）。
+        """
+        if self.reference_policy is None:
+            return torch.zeros((), device=self.device)
+        mask_t = obs_batch.get(self.standstill_anchor_group, None)
+        if mask_t is None:
+            return torch.zeros((), device=self.device)
+        mask = mask_t.reshape(-1) > 0.5
+        if not bool(mask.any()):
+            return torch.zeros((), device=self.device)
+        mean_theta = self.policy.act_inference(obs_batch)
+        with torch.no_grad():
+            mean_ref = self.reference_policy.act_inference(obs_batch)
+        return nn.functional.mse_loss(mean_theta[mask], mean_ref[mask])
 
     def update_counter(self) -> None:
         self.counter += 1
@@ -155,6 +215,7 @@ class PPORoA(PPO):
         metric_priv_obs: torch.Tensor | None = None
         metric_z_priv: torch.Tensor | None = None
         mean_recon_loss = 0.0 if self.teacher_recon_coef > 0.0 else None
+        mean_anchor_loss = 0.0 if self.reference_policy is not None else None
 
         # Get mini batch generator
         if self.policy.is_recurrent:
@@ -290,6 +351,12 @@ class PPORoA(PPO):
                 recon_loss = self.policy.teacher_reconstruction_loss(obs_batch)
                 loss = loss + self.teacher_recon_coef * recon_loss
 
+            # Term 5（可选）：零命令参考策略锚定。只约束 mask=1 的样本，避免拖慢
+            # 运动跟踪；参考策略是 frozen，梯度只进当前策略（actor + history encoder）。
+            if self.reference_policy is not None:
+                anchor_loss = self._standstill_anchor_loss(obs_batch)
+                loss = loss + self.standstill_anchor_coef * anchor_loss
+
             # Symmetry loss
             if self.symmetry:
                 if not self.symmetry["use_data_augmentation"]:
@@ -348,6 +415,8 @@ class PPORoA(PPO):
             mean_constraint_loss += constraint_loss.item()
             if mean_recon_loss is not None:
                 mean_recon_loss += recon_loss.item()
+            if mean_anchor_loss is not None:
+                mean_anchor_loss += float(anchor_loss.detach().item())
             mean_latent_distance += torch.mean(torch.norm(history_latent - privileged_latent.detach(), dim=-1)).item()
             if mean_rnd_loss is not None:
                 mean_rnd_loss += rnd_loss.item()
@@ -362,6 +431,8 @@ class PPORoA(PPO):
         mean_constraint_loss /= num_updates 
         if mean_recon_loss is not None:
             mean_recon_loss /= num_updates
+        if mean_anchor_loss is not None:
+            mean_anchor_loss /= num_updates
         mean_latent_distance /= num_updates
         if mean_rnd_loss is not None:
             mean_rnd_loss /= num_updates
@@ -388,6 +459,8 @@ class PPORoA(PPO):
             loss_dict["symmetry"] = mean_symmetry_loss
         if mean_recon_loss is not None:
             loss_dict["recon"] = mean_recon_loss
+        if mean_anchor_loss is not None:
+            loss_dict["standstill_anchor"] = mean_anchor_loss
 
         return loss_dict
 

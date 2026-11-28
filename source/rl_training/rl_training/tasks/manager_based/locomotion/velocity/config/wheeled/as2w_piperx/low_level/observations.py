@@ -168,7 +168,40 @@ class ObservationsCfg:
             self.enable_corruption = False
             self.concatenate_terms = True
 
+    @configclass
+    class AnchorCfg(ObsGroup):
+        """零命令参考策略锚定用的 1 维掩码（不进入 policy / critic 输入）。
+
+        只给 PPORoA 的 standstill anchor loss 采样用：rollout 时把它一并存进
+        storage，更新时只对 ``mask=1`` 的样本做 BC。加这个组不会改变策略网络
+        维度，也不会影响旧 checkpoint 的加载。
+        """
+
+        standstill = ObsTerm(
+            func=mdp.standstill_cmd_mask,
+            params={
+                "command_name": "base_velocity",
+                "command_threshold": 0.1,
+                "yaw_command_threshold": 0.1,
+            },
+            clip=(0.0, 1.0),
+        )
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = True
+
     policy: PolicyCfg = PolicyCfg()
     critic: CriticCfg = CriticCfg()
     history: HistoryCfg = HistoryCfg()
     privileged: PrivilegedCfg = PrivilegedCfg()
+
+
+@configclass
+class AnchorObservationsCfg(ObservationsCfg):
+    """仅给 StandstillAnchor 训练任务：额外输出 1 维零命令 mask。
+
+    独立成子类，保证普通 AS2W 任务的观测组与旧行为逐位一致。
+    """
+
+    anchor: ObservationsCfg.AnchorCfg = ObservationsCfg.AnchorCfg()

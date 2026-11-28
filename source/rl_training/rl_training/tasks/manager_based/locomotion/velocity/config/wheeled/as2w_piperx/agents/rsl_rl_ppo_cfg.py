@@ -79,6 +79,15 @@ class RslRlPpoAlgorithmHistoryCfg(RslRlPpoAlgorithmCfg):
     teacher_recon_coef: float = 0.0
     """教师锚点重建损失权重；0 = 关闭。需要 ``policy.teacher_recon_hidden_dims`` 非空。"""
 
+    standstill_anchor_coef: float = 0.0
+    """零命令参考策略锚定权重；0 = 关闭。只对 ``anchor`` 观测组 mask=1 的样本生效。"""
+
+    standstill_anchor_policy_path: str | None = None
+    """参考策略 checkpoint（``model_*.pt``，含 ``model_state_dict``）。"""
+
+    standstill_anchor_group: str = "anchor"
+    """提供零命令 mask 的观测组名（第 0 列 > 0.5 视为零命令）。"""
+
 
 @configclass
 class AS2WPiperXHistoryPPORunnerCfg(RslRlOnPolicyRunnerCfg):
@@ -141,3 +150,31 @@ class AS2WPiperXHistoryPPORunnerCfg(RslRlOnPolicyRunnerCfg):
         constraint_coef_schedule=(0.0, 0.1, 3000, 7000),
         teacher_recon_coef=1.0,
     )
+
+
+@configclass
+class AS2WPiperXStandstillAnchorPPORunnerCfg(AS2WPiperXHistoryPPORunnerCfg):
+    """AS2W 保护性微调：在现有对锁 checkpoint 上加零命令参考策略锚定。
+
+    用法（1k iter、coef=1.0）：
+
+        python scripts/reinforcement_learning/rsl_rl/train.py \
+            --task History-Adaptation-AS2W-PiperX-StandstillAnchor-v0 \
+            --headless --num_envs 4096 --seed 42 --max_iterations 1000 \
+            --resume --load_run 2026-11-26_21-45-28_remote4096_20k \
+            --checkpoint model_19999.pt \
+            --run_name standstill_anchor_coef1
+
+    A2 用 hydra 覆盖：``agent.algorithm.standstill_anchor_coef=5.0``。
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.experiment_name = "history_anchor_as2w_piperx_standstill"
+        self.obs_groups = dict(self.obs_groups)
+        self.obs_groups["anchor"] = ["anchor"]
+        self.algorithm.standstill_anchor_coef = 1.0
+        self.algorithm.standstill_anchor_policy_path = (
+            "logs/rsl_rl/history_anchor_as2w_piperx/"
+            "2026-11-26_21-45-28_remote4096_20k/model_19999.pt"
+        )

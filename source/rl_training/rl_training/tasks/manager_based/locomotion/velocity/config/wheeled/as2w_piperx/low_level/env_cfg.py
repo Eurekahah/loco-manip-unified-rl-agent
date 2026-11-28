@@ -32,6 +32,7 @@ from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_pip
     EventCfg,
 )
 from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_piperx.low_level.observations import (
+    AnchorObservationsCfg,
     ObservationsCfg,
 )
 from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_piperx.low_level.rewards import (
@@ -133,3 +134,17 @@ class AS2WPiperXFlatEnvCfg_PLAY(AS2WPiperXFlatEnvCfg):
         # ---- 静止惩罚取训练终值 ----
         self.rewards.stand_still_vel.weight = -2.0
         self.rewards.stand_still_wheel_vel.weight = -5e-4
+
+
+@configclass
+class AS2WPiperXFlatEnvCfg_StandstillAnchor(AS2WPiperXFlatEnvCfg):
+    """仅用于 AS2W 零命令参考策略锚定微调：附加 ``anchor`` 观测组。"""
+
+    observations: AnchorObservationsCfg = AnchorObservationsCfg()
+
+
+@configclass
+class AS2WPiperXFlatEnvCfg_StandstillAnchor_PLAY(AS2WPiperXFlatEnvCfg_PLAY):
+    """对应 PLAY；同样只在锚定任务里带 ``anchor`` 组。"""
+
+    observations: AnchorObservationsCfg = AnchorObservationsCfg()
