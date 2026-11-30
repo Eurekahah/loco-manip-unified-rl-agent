@@ -611,9 +611,16 @@ class privileged_env_params_v4(_PrivilegedCachedTerm):
         self.included_actuators = set(
             cfg.params.pop("included_actuators", ("joint", "wheel", "piper_arm", "piper_gripper"))
         )
+        # Optional filter for passive/compliance joints that must not consume
+        # privileged-gain channels. None keeps the original 24-joint layout.
+        self.excluded_joint_regex = cfg.params.pop("excluded_joint_regex", None)
 
         import re as _re
 
+        excluded_re = _re.compile(self.excluded_joint_regex) if self.excluded_joint_regex else None
+        self.considered_joint_names = [
+            jn for jn in self.asset.joint_names if excluded_re is None or not excluded_re.fullmatch(jn)
+        ]
         self.base_id = self.asset.body_names.index(self.base_body_name)
         self.gripper_id = self.asset.body_names.index(self.gripper_body_name)
         foot_re = _re.compile(self.foot_body_regex)
@@ -623,7 +630,7 @@ class privileged_env_params_v4(_PrivilegedCachedTerm):
         # 默认 `.*_wheel_joint` 对 M20 等价；AS2W 的轮关节叫 `*_foot`，必须显式传 `.*_foot`。
         # 数量对不上就直接报错，避免静默产生错位的通道。
         self.wheel_joint_names = {
-            jn for jn in self.asset.joint_names if _re.fullmatch(self.wheel_joint_regex, jn)
+            jn for jn in self.considered_joint_names if _re.fullmatch(self.wheel_joint_regex, jn)
         }
         if len(self.wheel_joint_names) != len(self.foot_body_ids):
             raise ValueError(
@@ -663,14 +670,14 @@ class privileged_env_params_v4(_PrivilegedCachedTerm):
                 self.d_col[jn] = j
 
         #: 走教师 latent 的关节顺序：[20 个非轮关节的 k] + [24 个关节的 d]
-        self.pos_joint_names = [jn for jn in self.asset.joint_names if jn not in self.wheel_joint_names]
-        self.out_dim = 1 + 3 + 1 + 3 + 2 + len(self.pos_joint_names) + len(self.asset.joint_names)
+        self.pos_joint_names = [jn for jn in self.considered_joint_names if jn not in self.wheel_joint_names]
+        self.out_dim = 1 + 3 + 1 + 3 + 2 + len(self.pos_joint_names) + len(self.considered_joint_names)
         print(
             f"[privileged-v4] 通道 = base{self.rng['base_add']} COM{self.rng['com_x']} "
             f"gripper_scale{self.rng['gripper_scale']} friction({self.rng['static']}/{self.rng['dynamic']}/"
             f"{self.rng['restitution']}) gain{self.rng['gain']} | "
             f"foot_bodies={self.foot_body_ids} 轮关节={sorted(self.wheel_joint_names)} | "
-            f"输出 {self.out_dim} 维（k:{len(self.pos_joint_names)} + d:{len(self.asset.joint_names)}）"
+            f"输出 {self.out_dim} 维（k:{len(self.pos_joint_names)} + d:{len(self.considered_joint_names)}）"
         )
 
     # ------------------------------------------------------------------ #
@@ -683,6 +690,7 @@ class privileged_env_params_v4(_PrivilegedCachedTerm):
         foot_body_regex: str = ".*wheel",
         wheel_joint_regex: str = ".*_wheel_joint",
         included_actuators: tuple[str, ...] = ("joint", "wheel", "piper_arm", "piper_gripper"),
+        excluded_joint_regex: str | None = None,
     ) -> torch.Tensor:
         """缓存版 __call__。
 
@@ -802,7 +810,7 @@ class privileged_env_params_v4(_PrivilegedCachedTerm):
                 k_ratio[jn] = ks[:, j]
                 d_ratio[jn] = ds[:, j]
         gain_parts = [_to_unit(k_ratio[jn], self.rng["gain"]) for jn in self.pos_joint_names]
-        gain_parts += [_to_unit(d_ratio[jn], self.rng["gain"]) for jn in self.asset.joint_names]
+        gain_parts += [_to_unit(d_ratio[jn], self.rng["gain"]) for jn in self.considered_joint_names]
         joint_gain = torch.stack(gain_parts, dim=-1)
 
         value = torch.cat([base_payload, base_com, ee_payload, foot_friction, link_friction, joint_gain], dim=-1)
