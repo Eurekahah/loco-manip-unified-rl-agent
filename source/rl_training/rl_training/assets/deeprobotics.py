@@ -466,3 +466,279 @@ AS2W_PIPERX_CFG = ArticulationCfg(
     },
 )
 """AS2-W X + Piper X articulation: 24 DOF (16 leg + 4 wheel + 6 arm + 2 gripper)."""
+
+
+##
+# AS2-W X + Piper X, head-mount variant（狗头安装版；原版 AS2W_PiperX 保持不变）
+##
+
+# 与 AS2W_PiperX 的唯一几何差异：base_to_arm 从车身中部 (0, 0, 0.0798) 前移到
+# 前传感器罩（“狗头”）上方 (0.20, 0, 0.145)。安装板足迹 x ∈ [0.1415, 0.24]，
+# y ∈ [-0.04, 0.04]；头顶最高点 z = 0.1326 m，安装面留 12.4 mm 间隙。
+# 铝支架尚未建模，当前等价于刚性支架；后续如要模拟支架柔性，可在此 fixed joint
+# 位置替换为带刚度/阻尼的被动自由度。
+AS2W_PIPERX_HEADMOUNT_URDF_PATH = (
+    f"{ISAACLAB_ASSETS_DATA_DIR}/AS2W_PiperX_HeadMount/urdf/AS2W_PiperX_HeadMount.urdf"
+)
+"""Path to the assembled AS2-W X + Piper X head-mount URDF."""
+
+AS2W_PIPERX_HEADMOUNT_STAND_JOINT_POS = dict(AS2W_PIPERX_STAND_JOINT_POS)
+"""Default joint positions of the head-mount variant (same standing pose as the original)."""
+
+
+AS2W_PIPERX_HEADMOUNT_CFG = ArticulationCfg(
+    spawn=sim_utils.UrdfFileCfg(
+        asset_path=AS2W_PIPERX_HEADMOUNT_URDF_PATH,
+        usd_dir=f"{ISAACLAB_ASSETS_DATA_DIR}/AS2W_PiperX_HeadMount/usd",
+        force_usd_conversion=False,
+        make_instanceable=True,
+        fix_base=False,
+        merge_fixed_joints=False,
+        self_collision=False,
+        collider_type="convex_hull",
+        joint_drive=sim_utils.UrdfConverterCfg.JointDriveCfg(
+            target_type="none",
+            gains=sim_utils.UrdfConverterCfg.JointDriveCfg.PDGainsCfg(stiffness=0.0, damping=0.0),
+        ),
+        activate_contact_sensors=True,
+        rigid_props=sim_utils.RigidBodyPropertiesCfg(
+            disable_gravity=False,
+            retain_accelerations=False,
+            linear_damping=0.0,
+            angular_damping=0.0,
+            max_linear_velocity=1000.0,
+            max_angular_velocity=1000.0,
+            max_depenetration_velocity=1.0,
+        ),
+        articulation_props=sim_utils.ArticulationRootPropertiesCfg(
+            enabled_self_collisions=False, solver_position_iteration_count=8, solver_velocity_iteration_count=2
+        ),
+    ),
+    init_state=ArticulationCfg.InitialStateCfg(
+        pos=(0.0, 0.0, 0.45),
+        joint_pos=AS2W_PIPERX_HEADMOUNT_STAND_JOINT_POS,
+        joint_vel={".*": 0.0},
+    ),
+    soft_joint_pos_limit_factor=0.95,
+    actuators={
+        "hip_thigh": DelayedPDActuatorCfg(
+            joint_names_expr=[".*_hip", ".*_thigh"],
+            effort_limit=60.0,
+            velocity_limit=25.0,
+            stiffness=250.0,
+            damping=6.0,
+            friction=0.0,
+            armature=0.01,
+            min_delay=0,
+            max_delay=0,
+        ),
+        "calf": DelayedPDActuatorCfg(
+            joint_names_expr=[".*_calf"],
+            effort_limit=90.0,
+            velocity_limit=16.67,
+            stiffness=250.0,
+            damping=6.0,
+            friction=0.0,
+            armature=0.01,
+            min_delay=0,
+            max_delay=0,
+        ),
+        "wheel": DelayedPDActuatorCfg(
+            joint_names_expr=[".*_foot"],
+            effort_limit=15.0,
+            velocity_limit=98.47,
+            stiffness=0.0,
+            damping=0.6,
+            friction=0.0,
+            armature=0.00243216,
+            min_delay=0,
+            max_delay=0,
+        ),
+        # Piper X 小惯量关节必须用隐式驱动；参数与原版一致。
+        "piper_arm": ImplicitActuatorCfg(
+            joint_names_expr=["arm_joint[1-6]"],
+            effort_limit_sim=100.0,
+            velocity_limit_sim=3.0,
+            stiffness=300.0,
+            damping=8.0,
+            friction=0.01,
+            armature=0.01,
+        ),
+        "piper_gripper": ImplicitActuatorCfg(
+            joint_names_expr=["gripper_joint[1-2]"],
+            effort_limit_sim=10.0,
+            velocity_limit_sim=1.0,
+            stiffness=286.0,
+            damping=5.0,
+            friction=0.01,
+            armature=0.01,
+        ),
+    },
+)
+"""AS2-W X + Piper X head-mount articulation: 24 DOF, same control layout as AS2W_PIPERX_CFG."""
+
+
+# --------------------------------------------------------------------------- #
+# AS2W-PiperX-HeadMount-Flex: rigid bracket + 6-DOF passive root compliance
+# --------------------------------------------------------------------------- #
+AS2W_PIPERX_HEADMOUNT_FLEX_URDF_PATH = (
+    f"{ISAACLAB_ASSETS_DATA_DIR}/AS2W_PiperX_HeadMount_Flex/urdf/AS2W_PiperX_HeadMount_Flex.urdf"
+)
+"""Path to the head-mount flex URDF."""
+
+AS2W_PIPERX_HEADMOUNT_FLEX_PASSIVE_JOINT_NAMES = (
+    "bracket_joint_x",
+    "bracket_joint_y",
+    "bracket_joint_z",
+    "bracket_joint_roll",
+    "bracket_joint_pitch",
+    "bracket_joint_yaw",
+)
+"""Six passive bracket DOFs: 3 prismatic + 3 revolute, serialized in URDF."""
+
+AS2W_PIPERX_HEADMOUNT_FLEX_ACTIVE_JOINT_NAMES = tuple(AS2W_PIPERX_STAND_JOINT_POS.keys())
+"""The original 24 actuated joints, in the same order as the rigid task."""
+
+# Uncalibrated first-pass values. They are deliberately exposed as constants so
+# they can be replaced by measured bracket stiffness/damping after bench tests.
+AS2W_PIPERX_HEADMOUNT_FLEX_PASSIVE_STIFFNESS = {
+    "bracket_joint_x": 150000.0,
+    "bracket_joint_y": 150000.0,
+    "bracket_joint_z": 200000.0,
+    "bracket_joint_roll": 1800.0,
+    "bracket_joint_pitch": 1800.0,
+    "bracket_joint_yaw": 900.0,
+}
+AS2W_PIPERX_HEADMOUNT_FLEX_PASSIVE_DAMPING = {
+    "bracket_joint_x": 200.0,
+    "bracket_joint_y": 200.0,
+    "bracket_joint_z": 300.0,
+    "bracket_joint_roll": 25.0,
+    "bracket_joint_pitch": 25.0,
+    "bracket_joint_yaw": 12.0,
+}
+AS2W_PIPERX_HEADMOUNT_FLEX_PASSIVE_EFFORT_LIMIT = {
+    "bracket_joint_x": 2000.0,
+    "bracket_joint_y": 2000.0,
+    "bracket_joint_z": 2000.0,
+    "bracket_joint_roll": 300.0,
+    "bracket_joint_pitch": 300.0,
+    "bracket_joint_yaw": 300.0,
+}
+AS2W_PIPERX_HEADMOUNT_FLEX_PASSIVE_VELOCITY_LIMIT = {
+    "bracket_joint_x": 2.0,
+    "bracket_joint_y": 2.0,
+    "bracket_joint_z": 2.0,
+    "bracket_joint_roll": 10.0,
+    "bracket_joint_pitch": 10.0,
+    "bracket_joint_yaw": 10.0,
+}
+
+AS2W_PIPERX_HEADMOUNT_FLEX_STAND_JOINT_POS = dict(AS2W_PIPERX_STAND_JOINT_POS)
+AS2W_PIPERX_HEADMOUNT_FLEX_STAND_JOINT_POS.update(
+    {name: 0.0 for name in AS2W_PIPERX_HEADMOUNT_FLEX_PASSIVE_JOINT_NAMES}
+)
+"""Standing pose; passive DOFs start at their zero equilibrium."""
+
+
+AS2W_PIPERX_HEADMOUNT_FLEX_CFG = ArticulationCfg(
+    spawn=sim_utils.UrdfFileCfg(
+        asset_path=AS2W_PIPERX_HEADMOUNT_FLEX_URDF_PATH,
+        usd_dir=f"{ISAACLAB_ASSETS_DATA_DIR}/AS2W_PiperX_HeadMount_Flex/usd",
+        force_usd_conversion=False,
+        make_instanceable=True,
+        fix_base=False,
+        merge_fixed_joints=False,
+        self_collision=False,
+        collider_type="convex_hull",
+        joint_drive=sim_utils.UrdfConverterCfg.JointDriveCfg(
+            target_type={".*": "none", "bracket_joint_.*": "position"},
+            gains=sim_utils.UrdfConverterCfg.JointDriveCfg.PDGainsCfg(
+                stiffness={".*": 0.0, **AS2W_PIPERX_HEADMOUNT_FLEX_PASSIVE_STIFFNESS},
+                damping={".*": 0.0, **AS2W_PIPERX_HEADMOUNT_FLEX_PASSIVE_DAMPING},
+            ),
+        ),
+        activate_contact_sensors=True,
+        rigid_props=sim_utils.RigidBodyPropertiesCfg(
+            disable_gravity=False,
+            retain_accelerations=False,
+            linear_damping=0.0,
+            angular_damping=0.0,
+            max_linear_velocity=1000.0,
+            max_angular_velocity=1000.0,
+            max_depenetration_velocity=1.0,
+        ),
+        articulation_props=sim_utils.ArticulationRootPropertiesCfg(
+            enabled_self_collisions=False, solver_position_iteration_count=8, solver_velocity_iteration_count=2
+        ),
+    ),
+    init_state=ArticulationCfg.InitialStateCfg(
+        pos=(0.0, 0.0, 0.45),
+        joint_pos=AS2W_PIPERX_HEADMOUNT_FLEX_STAND_JOINT_POS,
+        joint_vel={".*": 0.0},
+    ),
+    soft_joint_pos_limit_factor=0.95,
+    actuators={
+        "hip_thigh": DelayedPDActuatorCfg(
+            joint_names_expr=[".*_hip", ".*_thigh"],
+            effort_limit=60.0,
+            velocity_limit=25.0,
+            stiffness=250.0,
+            damping=6.0,
+            friction=0.0,
+            armature=0.01,
+            min_delay=0,
+            max_delay=0,
+        ),
+        "calf": DelayedPDActuatorCfg(
+            joint_names_expr=[".*_calf"],
+            effort_limit=90.0,
+            velocity_limit=16.67,
+            stiffness=250.0,
+            damping=6.0,
+            friction=0.0,
+            armature=0.01,
+            min_delay=0,
+            max_delay=0,
+        ),
+        "wheel": DelayedPDActuatorCfg(
+            joint_names_expr=[".*_foot"],
+            effort_limit=15.0,
+            velocity_limit=98.47,
+            stiffness=0.0,
+            damping=0.6,
+            friction=0.0,
+            armature=0.00243216,
+            min_delay=0,
+            max_delay=0,
+        ),
+        "piper_arm": ImplicitActuatorCfg(
+            joint_names_expr=["arm_joint[1-6]"],
+            effort_limit_sim=100.0,
+            velocity_limit_sim=3.0,
+            stiffness=300.0,
+            damping=8.0,
+            friction=0.01,
+            armature=0.01,
+        ),
+        "piper_gripper": ImplicitActuatorCfg(
+            joint_names_expr=["gripper_joint[1-2]"],
+            effort_limit_sim=10.0,
+            velocity_limit_sim=1.0,
+            stiffness=286.0,
+            damping=5.0,
+            friction=0.01,
+            armature=0.01,
+        ),
+        "bracket_compliance": ImplicitActuatorCfg(
+            joint_names_expr=[".*bracket_joint_.*"],
+            effort_limit_sim=AS2W_PIPERX_HEADMOUNT_FLEX_PASSIVE_EFFORT_LIMIT,
+            velocity_limit_sim=AS2W_PIPERX_HEADMOUNT_FLEX_PASSIVE_VELOCITY_LIMIT,
+            stiffness=AS2W_PIPERX_HEADMOUNT_FLEX_PASSIVE_STIFFNESS,
+            damping=AS2W_PIPERX_HEADMOUNT_FLEX_PASSIVE_DAMPING,
+            friction=0.0,
+            armature=0.0,
+        ),
+    },
+)
+"""AS2-W X + Piper X flex articulation: 24 active + 6 passive DOF."""
