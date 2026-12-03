@@ -26,6 +26,8 @@ from vtk.util.numpy_support import numpy_to_vtkIdTypeArray
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RIGID_DIR = REPO_ROOT / "deep_robotics_model" / "AS2W_PiperX_HeadMount"
 FLEX_DIR = REPO_ROOT / "deep_robotics_model" / "AS2W_PiperX_HeadMount_Flex"
+D435_DIR = REPO_ROOT / "deep_robotics_model" / "AS2W_PiperX_HeadMount_D435"
+H85D435_DIR = REPO_ROOT / "deep_robotics_model" / "AS2W_PiperX_HeadMount_H85D435"
 
 VARIANTS = {
     "rigid": {
@@ -43,6 +45,22 @@ VARIANTS = {
         "profile": REPO_ROOT / "docs" / "imgs" / "as2w_piperx_headmount_flex_profile.png",
         "title": "AS2-W X + Piper X  |  head-mount + 6-DOF passive compliance at the six-bolt deck",
         "legend": "gray = AS2-W X body      blue = aluminum bracket (riser + top plate)      red = Piper X base plate      orange = arm      teal = lidar",
+    },
+    "d435": {
+        "urdf": D435_DIR / "urdf" / "AS2W_PiperX_HeadMount_D435.urdf",
+        "views": REPO_ROOT / "docs" / "imgs" / "as2w_piperx_headmount_d435_views.png",
+        "detail": REPO_ROOT / "docs" / "imgs" / "as2w_piperx_headmount_d435_side_detail.png",
+        "profile": REPO_ROOT / "docs" / "imgs" / "as2w_piperx_headmount_d435_profile.png",
+        "title": "AS2-W X + Piper X + front D435  |  base_to_arm xyz = 0.215, 0, 0.1475 m",
+        "legend": "gray = AS2-W X body / JT128      red = Piper X base      orange = arm      blue = milled 6061 adapter + bracket      black = D435 25 x 90 x 25 mm envelope",
+    },
+    "h85d435": {
+        "urdf": H85D435_DIR / "urdf" / "AS2W_PiperX_HeadMount_H85D435.urdf",
+        "views": REPO_ROOT / "docs" / "imgs" / "as2w_piperx_headmount_h85d435_views.png",
+        "detail": REPO_ROOT / "docs" / "imgs" / "as2w_piperx_headmount_h85d435_side_detail.png",
+        "profile": REPO_ROOT / "docs" / "imgs" / "as2w_piperx_headmount_h85d435_profile.png",
+        "title": "AS2-W X + Piper X + full AS2_H85_D435 platform  |  arm base xyz = 0.203, 0, 0.1793 m",
+        "legend": "gray = AS2-W X body / JT128      red = Piper X base      orange = arm      steel blue = full milled 6061-T6 H85 platform      dark blue = D435 backplate      black = D435 25 x 90 x 25 mm envelope",
     },
 }
 
@@ -224,6 +242,14 @@ def color_for(link_name: str) -> tuple[tuple[float, float, float], float]:
         return (0.20, 0.42, 0.78), 1.0
     if link_name == "arm_base_link":
         return (0.92, 0.16, 0.12), 1.0
+    if link_name == "d435_head_adapter_link":
+        return (0.24, 0.48, 0.82), 1.0
+    if link_name == "d435_bracket_link":
+        return (0.12, 0.32, 0.68), 1.0
+    if link_name == "d435_camera_link":
+        return (0.09, 0.10, 0.12), 1.0
+    if link_name == "h85_platform_link":
+        return (0.18, 0.48, 0.68), 1.0
     if link_name.startswith("arm_link"):
         return (0.90, 0.48, 0.12), 1.0
     if link_name.startswith("gripper_"):
@@ -578,7 +604,377 @@ def render_side_detail_flex(
     canvas.save(out)
 
 
+def render_side_detail_d435(
+    root: ET.Element,
+    geometries: list[tuple[str, np.ndarray, np.ndarray]],
+    out: Path,
+    width: int = 1500,
+    height: int = 1000,
+    temp_dir: Path | None = None,
+) -> None:
+    transforms = forward_kinematics(root, {})
+    min_z = min(
+        (vertices @ transforms[link][:3, :3].T + transforms[link][:3, 3])[:, 2].min()
+        for link, vertices, _ in geometries
+    )
+    root_shift = np.eye(4)
+    root_shift[2, 3] = -min_z
+    transforms = {link: root_shift @ transform for link, transform in transforms.items()}
+    renderer, render_window, _ = build_renderer(geometries, transforms, ground_z=0.0)
+    render_window.SetSize(width, height)
+    base_z = root_shift[2, 3]
+    center = np.array([0.23, 0.0, base_z + 0.155])
+    position = center + np.array([0.0, -3.0, 0.0])
+    setup_camera(renderer, center, position, np.array([0.0, 0.0, 1.0]), 0.115)
+    temp_path = temp_dir / "d435_side_detail.png"
+    render_to_png(render_window, temp_path)
+    render_window.Finalize()
+
+    image = Image.open(temp_path).convert("RGB")
+    panel = 610
+    canvas = Image.new("RGB", (width + panel, height), "white")
+    canvas.paste(image, (0, 0))
+    draw = ImageDraw.Draw(canvas)
+    title_font = load_font(26)
+    label_font = load_font(17)
+    body_font = load_font(16)
+    small_font = load_font(14)
+
+    def display_xy(x: float, z: float) -> tuple[float, float]:
+        renderer.SetWorldPoint(x, 0.0, z + base_z, 1.0)
+        renderer.WorldToDisplay()
+        point = renderer.GetDisplayPoint()
+        return point[0], height - point[1]
+
+    guides = [
+        (0.13266, (12, 128, 60), "head apex  z = 0.1327", 9),
+        (0.13700, (190, 120, 10), "adapter underside  z = 0.1370", -5),
+        (0.14500, (32, 82, 176), "rail top / bracket foot underside  z = 0.1450", 9),
+        (0.14750, (196, 34, 24), "arm base underside  z = 0.1475", -5),
+        (0.15150, (40, 40, 40), "camera bottom  z = 0.1515", 9),
+        (0.17650, (40, 40, 40), "camera top  z = 0.1765", -5),
+    ]
+    for world_z, color, label, dy in guides:
+        _, y = display_xy(0.10, world_z)
+        draw.line([(24, y), (width + 6, y)], fill=color, width=2)
+        draw.text((width + 18, y + dy), label, fill=color, font=label_font)
+
+    p_low = display_xy(0.206, 0.13266)
+    p_high = display_xy(0.206, 0.13700)
+    draw.line([p_low, p_high], fill=(190, 120, 10), width=4)
+    draw.line([(p_low[0] - 9, p_low[1]), (p_low[0] + 9, p_low[1])], fill=(190, 120, 10), width=2)
+    draw.line([(p_high[0] - 9, p_high[1]), (p_high[0] + 9, p_high[1])], fill=(190, 120, 10), width=2)
+    draw.text((p_low[0] + 16, (p_low[1] + p_high[1]) * 0.5 - 8), "4.6 mm min clearance", fill=(150, 90, 0), font=small_font)
+
+    x0 = width + 18
+    draw.text((x0, 16), "D435 LOW BRACKET", fill=(20, 20, 20), font=title_font)
+    draw.text((x0, 50), "zero pose, side view (+x -> right)", fill=(90, 90, 90), font=label_font)
+    draw.text((x0, 92), "light blue = milled 6061 head adapter", fill=(32, 82, 176), font=body_font)
+    draw.text((x0, 116), "dark blue = original D435 folded bracket", fill=(20, 60, 135), font=body_font)
+    draw.text((x0, 140), "black = D435 simplified 25 x 90 x 25 mm", fill=(40, 40, 40), font=body_font)
+    draw.text((x0, 164), "red = Piper X base plate", fill=(196, 34, 24), font=body_font)
+    draw.line([(x0, 196), (width + panel - 18, 196)], fill=(210, 210, 210), width=1)
+    facts = [
+        "Arm base x = 0.2150 m after matching the CAD bracket.",
+        "Bracket datum x = 0.2540 m; datum - arm base = 39.0 mm.",
+        "Adapter footprint x = 0.205..0.274, z = 0.1370..0.1475 m.",
+        "Bracket fork feet: 31.3 x 26 x 2.5 mm at y = +/-47 mm.",
+        "Camera rear face x = 0.2765 m; lens looks along +X.",
+        "Camera envelope: x = 0.2765..0.3015, z = 0.1515..0.1765 m.",
+        "Adapter mass 146.75 g, bracket 21.93 g, camera 72 g.",
+    ]
+    for index, text in enumerate(facts):
+        draw.text((x0, 206 + index * 26), text, fill=(70, 70, 70), font=body_font)
+    draw.rectangle([x0, 430, width + panel - 18, 570], fill=(246, 247, 249), outline=(210, 214, 220))
+    notes = [
+        "Fixed-joint model: milled aluminum is treated as rigid.",
+        "Friction is imposed by the D435 event term at startup:",
+        "adapter/bracket mu = 0.60 / 0.45; camera = 0.50 / 0.40.",
+        "Screws and cable strain relief are not modeled.",
+    ]
+    for index, text in enumerate(notes):
+        draw.text((x0 + 10, 442 + index * 28), text, fill=(60, 65, 72), font=small_font)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out)
+
+
+def plot_head_profile_d435(urdf: Path, out: Path) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    mesh = trimesh.load(urdf.parent / "meshes" / "base_link.STL", force="mesh")
+    xs = np.arange(-0.18, 0.341, 0.005)
+    plt.figure(figsize=(10, 4.8), dpi=160)
+    for y, style, label in ((0.0, "-", "base_link top, y = 0"), (0.04, "--", "base_link top, y = +/-0.04")):
+        origin = np.c_[xs, np.full_like(xs, y), np.ones_like(xs)]
+        directions = np.tile([0.0, 0.0, -1.0], (len(xs), 1))
+        locations, ray_indices, _ = mesh.ray.intersects_location(origin, directions, multiple_hits=False)
+        z = np.full(len(xs), np.nan)
+        z[ray_indices] = locations[:, 2]
+        plt.plot(xs, z, style, color="#3b5b8c", linewidth=1.8, label=label)
+
+    ax = plt.gca()
+    ax.add_patch(plt.Rectangle((0.205, 0.1370), 0.069, 0.0105, facecolor="#6f9adb", alpha=0.70, edgecolor="#2859a8"))
+    ax.add_patch(plt.Rectangle((0.242, 0.1450), 0.0345, 0.0295, facecolor="#3767b6", alpha=0.58, edgecolor="#173f82"))
+    ax.add_patch(plt.Rectangle((0.2765, 0.1515), 0.0250, 0.0250, facecolor="#22252b", alpha=0.72, edgecolor="#111111"))
+    ax.axvline(0.215, color="#c0261a", linewidth=1.4, linestyle="--")
+    ax.axvline(0.254, color="#2859a8", linewidth=1.4, linestyle="--")
+    ax.annotate(
+        "",
+        xy=(0.215, 0.193),
+        xytext=(0.254, 0.193),
+        arrowprops={"arrowstyle": "<->", "color": "#5b5b5b"},
+    )
+    ax.text(0.2345, 0.198, "39 mm", ha="center", fontsize=9, color="#404040")
+    ax.annotate(
+        "4.6 mm min\nclearance",
+        xy=(0.206, 0.1350),
+        xytext=(0.105, 0.151),
+        arrowprops={"arrowstyle": "->", "color": "#a56a00"},
+        fontsize=9,
+        color="#8a5800",
+    )
+    ax.annotate(
+        "milled head adapter\nx = 0.205..0.274, z = 0.1370..0.1475",
+        xy=(0.239, 0.142),
+        xytext=(0.005, 0.170),
+        arrowprops={"arrowstyle": "->", "color": "#2859a8"},
+        fontsize=8,
+        color="#214f96",
+    )
+    ax.annotate(
+        "D435 bracket\nx = 0.242..0.2765\nz = 0.1450..0.1745",
+        xy=(0.267, 0.166),
+        xytext=(0.250, 0.230),
+        va="top",
+        arrowprops={"arrowstyle": "->", "color": "#173f82"},
+        bbox={"boxstyle": "round,pad=0.15", "facecolor": "white", "edgecolor": "none", "alpha": 0.9},
+        fontsize=8,
+        color="#173f82",
+    )
+    ax.annotate(
+        "D435 envelope\n25 x 90 x 25 mm",
+        xy=(0.289, 0.164),
+        xytext=(0.315, 0.190),
+        arrowprops={"arrowstyle": "->", "color": "#222222"},
+        fontsize=8,
+        color="#222222",
+    )
+    ax.text(
+        0.212,
+        0.229,
+        "arm base x = 0.215",
+        ha="right",
+        va="top",
+        fontsize=8,
+        color="#c0261a",
+        bbox={"boxstyle": "round,pad=0.15", "facecolor": "white", "edgecolor": "none", "alpha": 0.9},
+    )
+    plt.title("AS2-W base_link top profile: HeadMount + front low D435 bracket")
+    plt.xlabel("x / m (robot forward)")
+    plt.ylabel("z / m")
+    plt.xlim(-0.18, 0.36)
+    plt.ylim(0.06, 0.235)
+    plt.grid(alpha=0.25)
+    plt.legend(loc="lower right", fontsize=8)
+    plt.tight_layout()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(out)
+    plt.close()
+
+
+def render_side_detail_h85(
+    root: ET.Element,
+    geometries: list[tuple[str, np.ndarray, np.ndarray]],
+    out: Path,
+    width: int = 1800,
+    height: int = 900,
+    temp_dir: Path | None = None,
+) -> None:
+    transforms = forward_kinematics(root, {})
+    min_z = min(
+        (vertices @ transforms[link][:3, :3].T + transforms[link][:3, 3])[:, 2].min()
+        for link, vertices, _ in geometries
+    )
+    root_shift = np.eye(4)
+    root_shift[2, 3] = -min_z
+    transforms = {link: root_shift @ transform for link, transform in transforms.items()}
+    renderer, render_window, _ = build_renderer(geometries, transforms, ground_z=0.0)
+    render_window.SetSize(width, height)
+    base_z = root_shift[2, 3]
+    center = np.array([0.070, 0.0, base_z + 0.161])
+    position = center + np.array([0.0, -3.0, 0.0])
+    setup_camera(renderer, center, position, np.array([0.0, 0.0, 1.0]), 0.140)
+    temp_path = temp_dir / "h85d435_side_detail.png"
+    render_to_png(render_window, temp_path)
+    render_window.Finalize()
+
+    image = Image.open(temp_path).convert("RGB")
+    panel = 640
+    canvas = Image.new("RGB", (width + panel, height), "white")
+    canvas.paste(image, (0, 0))
+    draw = ImageDraw.Draw(canvas)
+    title_font = load_font(26)
+    label_font = load_font(17)
+    body_font = load_font(16)
+    small_font = load_font(14)
+
+    def display_xy(x: float, z: float) -> tuple[float, float]:
+        renderer.SetWorldPoint(x, 0.0, z + base_z, 1.0)
+        renderer.WorldToDisplay()
+        point = renderer.GetDisplayPoint()
+        return point[0], height - point[1]
+
+    guides = [
+        (0.0706, (176, 108, 14), "rear seat pads  z ~ 0.0706  (shim 4.14..4.20 mm)", 30, 9),
+        (0.1280, (176, 108, 14), "front head bosses  z ~ 0.128..0.130  (shim 0.27..2.22 mm)", 430, 9),
+        (0.1793, (196, 34, 24), "arm seat / bracket datum  z = 0.1793", 890, 9),
+        (0.1858, (40, 40, 40), "camera bottom  z = 0.1858", 1180, -18),
+        (0.2108, (40, 40, 40), "camera top  z = 0.2108", 1180, -18),
+    ]
+    for world_z, color, label, label_x, dy in guides:
+        _, y = display_xy(-0.16, world_z)
+        draw.line([(24, y), (width + 6, y)], fill=color, width=2)
+        text_box = draw.textbbox((label_x, y + dy), label, font=small_font)
+        draw.rectangle((text_box[0] - 3, text_box[1] - 2, text_box[2] + 3, text_box[3] + 2), fill=(255, 255, 255))
+        draw.text((label_x, y + dy), label, fill=color, font=small_font)
+
+    arm_x = display_xy(0.203, 0.228)
+    bracket_x = display_xy(0.242, 0.228)
+    draw.line([arm_x, bracket_x], fill=(72, 72, 72), width=2)
+    draw.line([(arm_x[0], arm_x[1] - 8), (arm_x[0], arm_x[1] + 8)], fill=(72, 72, 72), width=2)
+    draw.line([(bracket_x[0], bracket_x[1] - 8), (bracket_x[0], bracket_x[1] + 8)], fill=(72, 72, 72), width=2)
+    draw.text((arm_x[0] + 12, arm_x[1] - 22), "39.0 mm (CAD)", fill=(64, 64, 64), font=small_font)
+
+    x0 = width + 18
+    draw.text((x0, 16), "FULL AS2_H85_D435 PLATFORM", fill=(20, 20, 20), font=title_font)
+    draw.text((x0, 50), "zero pose, side view (+x -> right)", fill=(90, 90, 90), font=label_font)
+    draw.text((x0, 92), "steel blue = full milled 6061-T6 platform", fill=(32, 96, 148), font=body_font)
+    draw.text((x0, 116), "dark blue = D435 backplate", fill=(18, 66, 134), font=body_font)
+    draw.text((x0, 140), "black = D435 envelope 25 x 90 x 25 mm", fill=(40, 40, 40), font=body_font)
+    draw.text((x0, 164), "red = Piper X base plate", fill=(196, 34, 24), font=body_font)
+    draw.line([(x0, 196), (width + panel - 18, 196)], fill=(210, 210, 210), width=1)
+    facts = [
+        "Platform frame in base_link: (0.055, 0, 0.0903) m.",
+        "Arm base in base_link: (0.2030, 0, 0.1793) m (exact CAD seat).",
+        "Bracket datum: (0.2420, 0, 0.1793); 39.0 mm ahead of arm.",
+        "Camera origin: (0.2645, 0, 0.1983) m; lens looks along +X.",
+        "Platform 1.6784 kg; bracket 21.94 g; camera 72 g.",
+        "Rear seat gaps 4.14..4.20 mm require machined shims.",
+        "Head boss gaps 0.27..2.22 mm; global minimum 0.267 mm.",
+    ]
+    for index, text in enumerate(facts):
+        draw.text((x0, 206 + index * 26), text, fill=(70, 70, 70), font=body_font)
+    draw.rectangle([x0, 430, width + panel - 18, 574], fill=(246, 247, 249), outline=(210, 214, 220))
+    notes = [
+        "Fixed joints: bolts, preload and bracket compliance are not modeled.",
+        "Platform/bracket mu = 0.60 / 0.45; camera = 0.50 / 0.40.",
+        "HeadMount checkpoint reused; not retrained for +1.772 kg.",
+        "0.267 mm minimum gap is below normal machining tolerance.",
+    ]
+    for index, text in enumerate(notes):
+        draw.text((x0 + 10, 442 + index * 28), text, fill=(60, 65, 72), font=small_font)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out)
+
+
+def plot_head_profile_h85(urdf: Path, out: Path) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    mesh = trimesh.load(urdf.parent / "meshes" / "base_link.STL", force="mesh")
+    xs = np.arange(-0.18, 0.341, 0.005)
+    plt.figure(figsize=(10, 4.8), dpi=160)
+    for y, style, label in ((0.0, "-", "base_link top, y = 0"), (0.04, "--", "base_link top, y = +/-0.04")):
+        origin = np.c_[xs, np.full_like(xs, y), np.ones_like(xs)]
+        directions = np.tile([0.0, 0.0, -1.0], (len(xs), 1))
+        locations, ray_indices, _ = mesh.ray.intersects_location(origin, directions, multiple_hits=False)
+        z = np.full(len(xs), np.nan)
+        z[ray_indices] = locations[:, 2]
+        plt.plot(xs, z, style, color="#3b5b8c", linewidth=1.8, label=label)
+
+    platform = trimesh.load(urdf.parent / "meshes" / "h85_platform.STL", force="mesh")
+    platform.apply_translation([0.055, 0.0, 0.0903])
+    points = platform.vertices[:, [0, 2]]
+    from scipy.spatial import ConvexHull
+
+    hull = ConvexHull(points)
+    hull_points = points[hull.vertices]
+    hull_points = np.vstack([hull_points, hull_points[0]])
+    ax = plt.gca()
+    ax.fill(hull_points[:, 0], hull_points[:, 1], facecolor="#6fa3c8", alpha=0.22, edgecolor="#2d6f9e", linewidth=1.0)
+    ax.add_patch(plt.Rectangle((0.1445, 0.1793), 0.0985, 0.0860, facecolor="#e05a1a", alpha=0.32, edgecolor="#b03a0c"))
+    ax.add_patch(plt.Rectangle((0.2420, 0.1793), 0.0345, 0.0295, facecolor="#3767b6", alpha=0.55, edgecolor="#173f82"))
+    ax.add_patch(plt.Rectangle((0.2645, 0.1858), 0.0250, 0.0250, facecolor="#22252b", alpha=0.72, edgecolor="#111111"))
+    ax.axvline(0.203, color="#c0261a", linewidth=1.4, linestyle="--")
+    ax.axvline(0.242, color="#2859a8", linewidth=1.4, linestyle="--")
+    ax.annotate("", xy=(0.203, 0.230), xytext=(0.242, 0.230), arrowprops={"arrowstyle": "<->", "color": "#5b5b5b"})
+    ax.text(0.2225, 0.235, "39 mm", ha="center", fontsize=9, color="#404040")
+    ax.annotate(
+        "full H85 platform\nplatform frame (0.055, 0, 0.0903)",
+        xy=(-0.12, 0.105),
+        xytext=(-0.18, 0.250),
+        arrowprops={"arrowstyle": "->", "color": "#2d6f9e"},
+        fontsize=8,
+        color="#216087",
+    )
+    ax.annotate(
+        "Piper X arm seat\n(0.203, 0, 0.1793)",
+        xy=(0.203, 0.181),
+        xytext=(0.095, 0.270),
+        arrowprops={"arrowstyle": "->", "color": "#b03a0c"},
+        fontsize=8,
+        color="#8a2c0a",
+    )
+    ax.annotate(
+        "D435 datum\n(0.242, 0, 0.1793)",
+        xy=(0.242, 0.183),
+        xytext=(0.255, 0.252),
+        arrowprops={"arrowstyle": "->", "color": "#173f82"},
+        fontsize=8,
+        color="#173f82",
+    )
+    ax.annotate(
+        "D435 envelope\n25 x 90 x 25 mm",
+        xy=(0.277, 0.198),
+        xytext=(0.298, 0.225),
+        arrowprops={"arrowstyle": "->", "color": "#222222"},
+        fontsize=8,
+        color="#222222",
+    )
+    ax.text(
+        -0.195,
+        0.190,
+        "rear shims 4.14..4.20 mm\nfront boss shims 0.27..2.22 mm",
+        ha="left",
+        va="top",
+        fontsize=8,
+        color="#8a5800",
+        bbox={"boxstyle": "round,pad=0.2", "facecolor": "white", "edgecolor": "none", "alpha": 0.88},
+    )
+    plt.title("AS2-W base_link profile: full AS2_H85_D435 platform + Piper X + D435")
+    plt.xlabel("x / m (robot forward)")
+    plt.ylabel("z / m")
+    plt.xlim(-0.20, 0.32)
+    plt.ylim(0.05, 0.29)
+    plt.grid(alpha=0.25)
+    plt.legend(loc="lower right", fontsize=8)
+    plt.tight_layout()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(out)
+    plt.close()
+
+
 def plot_head_profile(urdf: Path, out: Path, variant: str = "rigid") -> None:
+    if variant == "d435":
+        return plot_head_profile_d435(urdf, out)
+    if variant == "h85d435":
+        return plot_head_profile_h85(urdf, out)
+
     import matplotlib
 
     matplotlib.use("Agg")
@@ -686,6 +1082,10 @@ def main() -> None:
     )
     if args.variant == "flex":
         render_side_detail_flex(root, geometries, args.detail_out, temp_dir=temp_dir)
+    elif args.variant == "d435":
+        render_side_detail_d435(root, geometries, args.detail_out, temp_dir=temp_dir)
+    elif args.variant == "h85d435":
+        render_side_detail_h85(root, geometries, args.detail_out, temp_dir=temp_dir)
     else:
         render_side_detail(root, geometries, args.detail_out, temp_dir=temp_dir)
     plot_head_profile(urdf, args.profile_out, args.variant)

@@ -579,6 +579,49 @@ AS2W_PIPERX_HEADMOUNT_CFG = ArticulationCfg(
 
 
 # --------------------------------------------------------------------------- #
+# AS2W-PiperX-HeadMount-D435: head mount + milled D435 camera bracket
+# --------------------------------------------------------------------------- #
+AS2W_PIPERX_HEADMOUNT_D435_URDF_PATH = (
+    f"{ISAACLAB_ASSETS_DATA_DIR}/AS2W_PiperX_HeadMount_D435/urdf/AS2W_PiperX_HeadMount_D435.urdf"
+)
+"""Path to the head-mount + front D435 bracket URDF."""
+
+# Same 24 actuated joints as HeadMount.  Only the fixed base_to_arm pose changed
+# (0.20/0.145 -> 0.215/0.1475) and three fixed accessory links were appended.
+# Observation / action / actuator layout is therefore bit-identical to
+# AS2W_PIPERX_HEADMOUNT_CFG, so HeadMount checkpoints load unchanged.
+AS2W_PIPERX_HEADMOUNT_D435_CFG = AS2W_PIPERX_HEADMOUNT_CFG.replace(
+    spawn=AS2W_PIPERX_HEADMOUNT_CFG.spawn.replace(
+        asset_path=AS2W_PIPERX_HEADMOUNT_D435_URDF_PATH,
+        usd_dir=f"{ISAACLAB_ASSETS_DATA_DIR}/AS2W_PiperX_HeadMount_D435/usd",
+    ),
+)
+"""AS2-W X + Piper X head-mount + D435 bracket; 24 DOF, HeadMount-compatible."""
+
+
+# --------------------------------------------------------------------------- #
+# AS2W-PiperX-HeadMount-H85D435: full AS2_H85_D435 platform + D435 camera
+# --------------------------------------------------------------------------- #
+AS2W_PIPERX_HEADMOUNT_H85D435_URDF_PATH = (
+    f"{ISAACLAB_ASSETS_DATA_DIR}/AS2W_PiperX_HeadMount_H85D435/urdf/AS2W_PiperX_HeadMount_H85D435.urdf"
+)
+"""Path to the full low-profile H85 platform + D435 URDF."""
+
+# Same 24 actuated joints.  The fixed chain is now
+# base_link -> h85_platform_link -> arm_base_link; the arm seat is at the CAD
+# position (148, 0, 89) mm on the platform, so the 39 mm arm/bracket relation is
+# exact.  Observation / action / actuator layout is unchanged, so HeadMount
+# checkpoints still load.
+AS2W_PIPERX_HEADMOUNT_H85D435_CFG = AS2W_PIPERX_HEADMOUNT_CFG.replace(
+    spawn=AS2W_PIPERX_HEADMOUNT_CFG.spawn.replace(
+        asset_path=AS2W_PIPERX_HEADMOUNT_H85D435_URDF_PATH,
+        usd_dir=f"{ISAACLAB_ASSETS_DATA_DIR}/AS2W_PiperX_HeadMount_H85D435/usd",
+    ),
+)
+"""AS2-W X + Piper X with the full AS2_H85_D435 platform; 24 DOF."""
+
+
+# --------------------------------------------------------------------------- #
 # AS2W-PiperX-HeadMount-Flex: rigid bracket + 6-DOF passive root compliance
 # --------------------------------------------------------------------------- #
 AS2W_PIPERX_HEADMOUNT_FLEX_URDF_PATH = (

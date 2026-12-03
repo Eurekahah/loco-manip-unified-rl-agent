@@ -8,10 +8,25 @@
 |---|---|---|---|
 | 1 | `History-Adaptation-AS2W-PiperX-HeadMount-v0` | `local_headmount_rigid_20k` | 20000 |
 | 2 | `History-Adaptation-AS2W-PiperX-HeadMount-Flex-v0` | `local_headmount_flex_20k` | 20000 |
+| 3 | `History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Attitude-v0` | `local_headmount_h85d435_attitude_20k` | 20000 |
 
 原版 `History-Adaptation-AS2W-PiperX-v0` 本机已有完整 20k 结果
 （`logs/rsl_rl/history_anchor_as2w_piperx/2026-11-26_21-45-28_remote4096_20k/model_19999.pt`），
 所以不重复排队。
+
+H85D435 姿态微调从 HeadMount 的 `model_19999.pt` 热启动，使用
+`--resume --reset_iteration --checkpoint <绝对路径>`，因此新 run 从第 0 次迭代
+开始，旧 run 的 checkpoint 不会被覆盖。该任务的 `vx` 固定为 `[-1, 1] m/s`；
+机身 height 先固定在默认站高、25k 步后放开，机身 pitch 先为 0、50k 步后放开，
+机身 roll 全程为 0；末端姿态仍使用原来的三阶段 EE 课程，且移除了 `upward`
+奖励。
+
+单独启动该任务：
+
+```powershell
+C:\Users\autolab\miniconda3\python.exe scripts\tools\run_local_training_queue.py `
+  --tasks h85d435_attitude --num-envs 4096 --iterations 20000 --seed 42
+```
 
 ## 为什么用 4096 环境
 

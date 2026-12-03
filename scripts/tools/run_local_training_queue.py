@@ -40,6 +40,14 @@ TASKS = {
         "run": "local_headmount_flex_20k",
         "experiment": "history_anchor_as2w_piperx_headmount_flex",
     },
+    "h85d435_attitude": {
+        "task": "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Attitude-v0",
+        "run": "local_headmount_h85d435_attitude_20k",
+        "experiment": "history_anchor_as2w_piperx_headmount_h85d435",
+        "resume_experiment": "history_anchor_as2w_piperx_headmount",
+        "resume_run": "2026-11-29_22-21-37_headmount_rigid_20k_1460",
+        "resume_checkpoint": "model_19999.pt",
+    },
 }
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -189,10 +197,18 @@ def run_job(key: str, spec: dict, args: argparse.Namespace, tee: Tee) -> str:
     metrics_path = QUEUE_DIR / f"{stamp}_{run_name}.metrics.csv"
     status_path = QUEUE_DIR / "status.json"
 
+    resume_args = ""
+    if spec.get("resume_run"):
+        resume_checkpoint = RUN_ROOT / spec["resume_experiment"] / spec["resume_run"] / spec["resume_checkpoint"]
+        if not resume_checkpoint.is_file():
+            tee.write(f"[fail] {key}: resume checkpoint not found: {resume_checkpoint}")
+            return "failed"
+        resume_args = f' --resume --reset_iteration --checkpoint "{resume_checkpoint}"'
     command = (
         f'conda run --no-capture-output -n {CONDA_ENV} cmd /c "chcp 65001 >nul && '
         f'"{ISAACLAB_BAT}" -p "{TRAIN_PY}" --task {spec["task"]} --num_envs {args.num_envs} '
-        f'--max_iterations {args.iterations} --seed {args.seed} --headless --run_name {run_name}"'
+        f'--max_iterations {args.iterations} --seed {args.seed} --headless --run_name {run_name}'
+        f'{resume_args}"'
     )
     tee.write(f"=== start {key} ===")
     tee.write(f"task      : {spec['task']}")
@@ -329,7 +345,11 @@ def run_job(key: str, spec: dict, args: argparse.Namespace, tee: Tee) -> str:
 
     expected = RUN_ROOT / spec["experiment"]
     candidates = sorted(expected.glob(f"*_{run_name}"), key=lambda path: path.name)
-    checkpoint = candidates[-1] / f"model_{args.iterations - 1}.pt" if candidates else None
+    checkpoint = None
+    if candidates:
+        models = list(candidates[-1].glob("model_*.pt"))
+        models.sort(key=lambda path: int(path.stem.removeprefix("model_")))
+        checkpoint = models[-1] if models else None
     if checkpoint is None or not checkpoint.exists():
         tee.write(f"[fail] {key}: final checkpoint model_{args.iterations - 1}.pt not found")
         return "failed"
@@ -344,7 +364,11 @@ def run_job(key: str, spec: dict, args: argparse.Namespace, tee: Tee) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--tasks", default="rigid,flex", help="comma separated subset of: rigid,flex")
+    parser.add_argument(
+        "--tasks",
+        default="rigid,flex",
+        help="comma separated subset of: rigid,flex,h85d435_attitude",
+    )
     parser.add_argument("--num-envs", type=int, default=4096)
     parser.add_argument("--iterations", type=int, default=20000)
     parser.add_argument("--seed", type=int, default=42)

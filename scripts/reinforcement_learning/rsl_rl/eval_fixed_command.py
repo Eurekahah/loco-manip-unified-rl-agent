@@ -181,6 +181,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
     if args_cli.no_push and hasattr(env_cfg.events, "randomize_push_robot"):
         env_cfg.events.randomize_push_robot = None
+    if args_cli.no_push and hasattr(env_cfg.events, "randomize_apply_external_force_torque"):
+        env_cfg.events.randomize_apply_external_force_torque = None
 
     # ---- 固定命令：关重采样 + 直接给 yaw 角速度（部署语义）+ 观测去噪 ----
     cmd_cfg = env_cfg.commands.base_velocity

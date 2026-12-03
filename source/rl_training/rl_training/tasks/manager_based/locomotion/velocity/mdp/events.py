@@ -127,7 +127,7 @@ def randomize_rigid_body_inertia(
             distribution,
         )
         # Assign the randomized values back to the inertia tensor
-        inertias[env_ids[:, None], body_ids, idx] = randomized_inertias
+        inertias[env_ids[:, None], body_ids, idx] = randomized_inertias[env_ids[:, None], body_ids]
 
     # set the inertia tensors into the physics simulation
     asset.root_physx_view.set_inertias(inertias, env_ids)

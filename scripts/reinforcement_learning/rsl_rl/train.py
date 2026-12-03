@@ -37,6 +37,12 @@ parser.add_argument(
 parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment")
 parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy training iterations.")
 parser.add_argument(
+    "--reset_iteration",
+    action="store_true",
+    default=False,
+    help="Reset the loaded checkpoint iteration counter to zero (new fine-tune run).",
+)
+parser.add_argument(
     "--distributed", action="store_true", default=False, help="Run training with multiple GPUs or nodes."
 )
 # append RSL-RL cli arguments
@@ -151,7 +157,17 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     # save resume path before creating a new log_dir
     if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
-        resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
+        # ``load_checkpoint`` may be an absolute checkpoint path when fine-tuning a
+        # task whose new experiment directory does not exist yet.  Keep the normal
+        # run-name lookup for every existing workflow.
+        if (
+            isinstance(agent_cfg.load_checkpoint, str)
+            and os.path.isabs(agent_cfg.load_checkpoint)
+            and os.path.isfile(agent_cfg.load_checkpoint)
+        ):
+            resume_path = agent_cfg.load_checkpoint
+        else:
+            resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
 
     # wrap for video recording
     if args_cli.video:
@@ -184,6 +200,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
         # load previously trained model
         runner.load(resume_path)
+        if args_cli.reset_iteration:
+            runner.current_learning_iteration = 0
+            print("[INFO]: Reset learning iteration counter to 0 for this fine-tune run.")
 
     # dump the configuration into log-directory
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)

@@ -14,6 +14,8 @@
 """Launch Isaac Sim Simulator first."""
 
 import argparse
+import json
+import math
 import os
 import sys
 
@@ -28,6 +30,7 @@ import cli_args
 parser = argparse.ArgumentParser(description="Train an RL agent with RSL-RL.")
 parser.add_argument("--video", action="store_true", default=False, help="Record videos during training.")
 parser.add_argument("--video_length", type=int, default=200, help="Length of the recorded video (in steps).")
+parser.add_argument("--max_steps", type=int, default=0, help="Stop after this many policy steps; 0 = run until closed.")
 parser.add_argument(
     "--disable_fabric", action="store_true", default=False, help="Disable fabric and use USD I/O operations."
 )
@@ -39,6 +42,7 @@ parser.add_argument(
 parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment")
 parser.add_argument("--real-time", action="store_true", default=False, help="Run in real-time, if possible.")
 parser.add_argument("--keyboard", action="store_true", default=False, help="Whether to use keyboard.")
+parser.add_argument("--camera-follow", action="store_true", default=False, help="Keep the recorded viewport on env 0.")
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
@@ -228,6 +232,17 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     obs = env.get_observations()
     
     timestep = 0
+    root_heights: list[float] = []
+    root_heights_all: list[float] = []
+    tilts_deg: list[float] = []
+    tilts_all_mean_deg: list[float] = []
+    tilts_all_max_deg: list[float] = []
+    metric_sums: dict[str, dict[str, float]] = {}
+    metric_counts: dict[str, dict[str, int]] = {}
+    done_count = 0
+    termination_counts: dict[str, int] = {}
+    done_steps: list[int] = []
+    robot = env.unwrapped.scene["robot"]
     # simulate environment
     while simulation_app.is_running():
         start_time = time.time()
@@ -237,20 +252,105 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             actions = policy(obs)
 
             # env stepping
-            obs, _, _, _ = env.step(actions)
+            obs, _, dones, extras = env.step(actions)
+        timestep += 1
+        if args_cli.max_steps or args_cli.video:
+            root_heights.append(float(robot.data.root_pos_w[0, 2].item()))
+            root_heights_all.append(float(robot.data.root_pos_w[:, 2].mean().item()))
+            gravity_z = torch.clamp(-robot.data.projected_gravity_b[0, 2], -1.0, 1.0)
+            tilts_deg.append(float(torch.acos(gravity_z).item() * 180.0 / math.pi))
+            gravity_z_all = torch.clamp(-robot.data.projected_gravity_b[:, 2], -1.0, 1.0)
+            tilt_all = torch.acos(gravity_z_all) * 180.0 / math.pi
+            tilts_all_mean_deg.append(float(tilt_all.mean().item()))
+            tilts_all_max_deg.append(float(tilt_all.max().item()))
+            for term_name in ("body_pose", "ee_pose"):
+                try:
+                    term = env.unwrapped.command_manager.get_term(term_name)
+                except Exception:
+                    continue
+                for key, value in getattr(term, "metrics", {}).items():
+                    if isinstance(value, torch.Tensor):
+                        scalar = float(value.float().mean().item())
+                    else:
+                        scalar = float(value)
+                    metric_sums.setdefault(term_name, {})[key] = (
+                        metric_sums.setdefault(term_name, {}).get(key, 0.0) + scalar
+                    )
+                    metric_counts.setdefault(term_name, {})[key] = (
+                        metric_counts.setdefault(term_name, {}).get(key, 0) + 1
+                    )
+            done_count += int(dones[0].item())
+            if dones[0].item():
+                done_steps.append(timestep)
+                for key, value in extras.get("log", {}).items():
+                    if key.startswith("Episode_Termination/") and value > 0.0:
+                        name = key.removeprefix("Episode_Termination/")
+                        termination_counts[name] = termination_counts.get(name, 0) + 1
         if args_cli.video:
-            timestep += 1
             # Exit the play loop after recording one video
             if timestep == args_cli.video_length:
                 break
+        if args_cli.max_steps and timestep >= args_cli.max_steps:
+            break
 
-        if args_cli.keyboard:
+        if args_cli.keyboard or args_cli.camera_follow:
             camera_follow(env)
 
         # time delay for real-time evaluation
         sleep_time = dt - (time.time() - start_time)
         if args_cli.real_time and sleep_time > 0:
             time.sleep(sleep_time)
+
+    if root_heights:
+        names = list(robot.data.body_names)
+        base_position = robot.data.body_pos_w[0, names.index("base_link")].cpu().numpy()
+        summary = {
+            "steps": timestep,
+            "done_count": done_count,
+            "done_steps": done_steps,
+            "terminations": termination_counts,
+            "root_height_mean_m": sum(root_heights) / len(root_heights),
+            "root_height_min_m": min(root_heights),
+            "root_height_max_m": max(root_heights),
+            "tilt_max_deg": max(tilts_deg),
+            "root_height_all_mean_m": sum(root_heights_all) / len(root_heights_all),
+            "root_height_all_min_m": min(root_heights_all),
+            "root_height_all_max_m": max(root_heights_all),
+            "tilt_all_mean_deg": sum(tilts_all_mean_deg) / len(tilts_all_mean_deg),
+            "tilt_all_max_deg": max(tilts_all_max_deg),
+            "base_link_position_w": base_position.tolist(),
+        }
+        metric_terms = {}
+        for term_name, sums in metric_sums.items():
+            metric_terms[term_name] = {
+                key: sums[key] / max(metric_counts[term_name][key], 1) for key in sums
+            }
+        if metric_terms:
+            summary["command_metrics_time_mean"] = metric_terms
+        for name in ("arm_base_link", "d435_head_adapter_link", "d435_bracket_link", "d435_camera_link"):
+            if name in names:
+                summary[f"{name}_relative_to_base_w"] = (
+                    robot.data.body_pos_w[0, names.index(name)].cpu().numpy() - base_position
+                ).tolist()
+        accessory_names = {"h85_platform_link", "d435_bracket_link", "d435_camera_link"}
+        if accessory_names.intersection(names):
+            masses = robot.root_physx_view.get_masses()[0].detach().cpu().numpy()
+            material_props = robot.root_physx_view.get_material_properties()[0].detach().cpu().numpy()
+            shape_offset = 0
+            accessory_info = {}
+            for body_index, name in enumerate(names):
+                link_view = robot._physics_sim_view.create_rigid_body_view(
+                    robot.root_physx_view.link_paths[0][body_index]
+                )
+                shape_count = int(link_view.max_shapes)
+                if name in accessory_names:
+                    accessory_info[name] = {
+                        "mass_kg": float(masses[body_index]),
+                        "shape_materials": material_props[shape_offset : shape_offset + shape_count].tolist(),
+                    }
+                shape_offset += shape_count
+            summary["accessory_bodies"] = accessory_info
+        print("[play-summary] " + json.dumps(summary, indent=2), flush=True)
 
     # close the simulator
     env.close()
