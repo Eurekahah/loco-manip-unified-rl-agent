@@ -29,6 +29,10 @@ four      前左后右四路鱼眼，Scene key: fisheye_cam0..fisheye_cam3
 所有相机都是 `Robot/base_link` 的子 prim，会随 M20 机器人刚性移动。默认安装位置为
 `(-0.44, 0.0, 0.34) m`，即 `base_link` 尾部上方；单路理想等距鱼眼 FOV 为 200 度。
 
+AS2W-PiperX 遥操复用同一套理想双目/四目鱼眼与拼接，但默认安装点改为
+`(-0.24, 0.0, 0.28) m`（AS2W `base_link` 车尾上方），并可通过
+`--fisheye-mount-pos X Y Z` 覆盖。
+
 ### 遥操默认值
 
 以下参数不需要再写进命令：

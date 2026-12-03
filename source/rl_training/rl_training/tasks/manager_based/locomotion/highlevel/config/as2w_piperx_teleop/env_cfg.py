@@ -62,7 +62,9 @@ _LOW_LEVEL_TELEOP_POLICY = resolve_policy_path(
 _low_level_env_cfg = AS2WPiperXFlatEnvCfg()
 
 
-def _as2w_teleop_command_ranges() -> mdp.TeleopLLActionCfg.LowLevelCommandRanges:
+def _as2w_teleop_command_ranges(
+    profile=_PROFILE,
+) -> mdp.TeleopLLActionCfg.LowLevelCommandRanges:
     """遥操高层命令的物理范围（body 系 EE + 机身姿态）。
 
     EE 的可达范围用 AS2W 实测工作空间（``profile.ee_workspace``，以 arm_base_link
@@ -81,9 +83,33 @@ def _as2w_teleop_command_ranges() -> mdp.TeleopLLActionCfg.LowLevelCommandRanges
         ee_pitch=(-math.pi / 2.0, 0.0),
         # 默认站高 0.4466 m 略高于训练命令上界 0.45，留 1 cm 余量避免 reset 首帧
         # 就被 clamp 到上界、导致「按 C 升不起来」。
-        target_height=(_PROFILE.base_height_range[0], 0.46),
+        target_height=(profile.base_height_range[0], 0.46),
         target_pitch=(-0.35, 0.35),
         target_roll=(-0.25, 0.25),
+    )
+
+
+def make_as2w_teleop_action_cfg(
+    *,
+    low_level_env_cfg,
+    profile,
+    policy_path: str,
+) -> mdp.TeleopLLActionCfg:
+    """Build the shared 12-D chassis/EE/body teleop action term."""
+    return mdp.TeleopLLActionCfg(
+        asset_name="robot",
+        policy_path=policy_path,
+        low_level_decimation=4,
+        low_level_leg_actions=low_level_env_cfg.actions.joint_pos,
+        low_level_wheel_actions=low_level_env_cfg.actions.joint_vel,
+        low_level_ee_actions=low_level_env_cfg.actions.ee_ik,
+        low_level_observations=low_level_env_cfg.observations.policy,
+        low_level_command_ranges=_as2w_teleop_command_ranges(profile),
+        ee_body_name=profile.body_groups.ee,
+        feet_body_names=profile.foot_body_regex,
+        feet_radius=profile.wheel_radius,
+        default_body_height=profile.default_base_height,
+        debug_vis=False,
     )
 
 
@@ -91,20 +117,10 @@ def _as2w_teleop_command_ranges() -> mdp.TeleopLLActionCfg.LowLevelCommandRanges
 class AS2WPiperXTeleopActionsCfg:
     """13 维高层动作：12 维 TeleopLLAction + 1 维夹爪。"""
 
-    pre_trained_pick_action = mdp.TeleopLLActionCfg(
-        asset_name="robot",
+    pre_trained_pick_action = make_as2w_teleop_action_cfg(
+        low_level_env_cfg=_low_level_env_cfg,
+        profile=_PROFILE,
         policy_path=_LOW_LEVEL_TELEOP_POLICY,
-        low_level_decimation=4,
-        low_level_leg_actions=_low_level_env_cfg.actions.joint_pos,
-        low_level_wheel_actions=_low_level_env_cfg.actions.joint_vel,
-        low_level_ee_actions=_low_level_env_cfg.actions.ee_ik,
-        low_level_observations=_low_level_env_cfg.observations.policy,
-        low_level_command_ranges=_as2w_teleop_command_ranges(),
-        ee_body_name=_PROFILE.body_groups.ee,
-        feet_body_names=_PROFILE.foot_body_regex,
-        feet_radius=_PROFILE.wheel_radius,
-        default_body_height=_PROFILE.default_base_height,
-        debug_vis=False,
     )
 
     gripper_action = mdp.BinaryJointPositionActionCfg(

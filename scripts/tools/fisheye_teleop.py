@@ -196,6 +196,7 @@ def add_fisheye_rig(
     mount_pos: tuple[float, float, float] | list[float],
     lens_offset: float,
     with_depth: bool = False,
+    camera_prefix: str = "M20",
 ) -> FisheyeRigSpec:
     """Attach the selected fisheye rig to an Isaac Lab scene config."""
     if mode == "two":
@@ -211,7 +212,7 @@ def add_fisheye_rig(
         front_pos = mount + np.array([lens_offset, 0.0, 0.0], dtype=np.float64)
         back_pos = mount - np.array([lens_offset, 0.0, 0.0], dtype=np.float64)
         env_cfg.scene.fisheye_front = _make_dual_camera(
-            prim_path="{ENV_REGEX_NS}/Robot/base_link/M20PanoFront",
+            prim_path=f"{{ENV_REGEX_NS}}/Robot/base_link/{camera_prefix}PanoFront",
             pos=front_pos,
             rotation=front_rotation,
             width=width,
@@ -221,7 +222,7 @@ def add_fisheye_rig(
             with_depth=with_depth,
         )
         env_cfg.scene.fisheye_back = _make_dual_camera(
-            prim_path="{ENV_REGEX_NS}/Robot/base_link/M20PanoBack",
+            prim_path=f"{{ENV_REGEX_NS}}/Robot/base_link/{camera_prefix}PanoBack",
             pos=back_pos,
             rotation=back_rotation,
             width=width,
@@ -248,7 +249,7 @@ def add_fisheye_rig(
             env_cfg.scene,
             scene_key,
             _make_optical_camera(
-                prim_path=f"{{ENV_REGEX_NS}}/Robot/base_link/M20FourCam{index}",
+                prim_path=f"{{ENV_REGEX_NS}}/Robot/base_link/{camera_prefix}FourCam{index}",
                 pos=mount,
                 optical_to_base=rotation,
                 width=width,

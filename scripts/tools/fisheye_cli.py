@@ -8,6 +8,7 @@ import argparse
 FISHEYE_RIG_CHOICES = ("none", "two", "dual", "four")
 PANORAMA_BACKEND_CHOICES = ("auto", "gpu", "cpu")
 HDF5_COMPRESSION_CHOICES = ("none", "lzf", "gzip1", "gzip4")
+DEFAULT_FISHEYE_MOUNT_POS = (-0.44, 0.0, 0.34)
 
 
 def add_fisheye_args(
@@ -50,9 +51,9 @@ def add_fisheye_args(
         "--fisheye-mount-pos",
         type=float,
         nargs=3,
-        default=(-0.44, 0.0, 0.34),
+        default=DEFAULT_FISHEYE_MOUNT_POS,
         metavar=("X", "Y", "Z"),
-        help="Rig origin in the M20 base_link frame.",
+        help="Rig origin in the robot base_link frame.",
     )
     parser.add_argument(
         "--fisheye-lens-offset",

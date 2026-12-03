@@ -304,12 +304,14 @@ AS2W-PiperX 复用与 M20 完全相同的 13 维高层遥操接口（`[vx, vy, w
 
 | 项 | 值 |
 |---|---|
-| 任务 ID | `AS2W-PiperX-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
-| env cfg | `source/rl_training/rl_training/tasks/manager_based/locomotion/highlevel/config/as2w_piperx_teleop/env_cfg.py` |
-| 默认低层策略 | `logs/rsl_rl/history_anchor_as2w_piperx/2026-11-26_21-45-28_remote4096_20k/exported_deploy/policy.pt` |
+| 普通版任务 ID | `AS2W-PiperX-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
+| HeadMount 任务 ID | `AS2W-PiperX-HeadMount-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
+| HeadMount env cfg | `source/rl_training/rl_training/tasks/manager_based/locomotion/highlevel/config/as2w_piperx_headmount_teleop/env_cfg.py` |
+| HeadMount 默认低层策略 | `logs/rsl_rl/history_anchor_as2w_piperx_headmount/2026-11-29_22-21-37_headmount_rigid_20k_1460/exported_deploy/policy.pt` |
 | 策略来源 | 该目录 `policy_layout.json` 的 `source_checkpoint = model_19999.pt` |
 | 策略规格 | policy_obs 83 + history 10x70（700）→ action 16（leg 12 + wheel 4 + IK 0） |
-| 覆盖策略 | 环境变量 `RL_TRAINING_LOW_LEVEL_POLICY_AS2W_TELEOP_HISTORY=<abs/path/policy.pt>` |
+| 普通版覆盖策略 | `RL_TRAINING_LOW_LEVEL_POLICY_AS2W_TELEOP_HISTORY=<abs/path/policy.pt>` |
+| HeadMount 覆盖策略 | `RL_TRAINING_LOW_LEVEL_POLICY_AS2W_HEADMOUNT_TELEOP_HISTORY=<abs/path/policy.pt>` |
 
 > 注意：遥操必须使用 `exported_deploy/policy.pt`（含 history encoder 的部署态导出），
 > 不能直接指向训练用的 `model_19999.pt`。当前 `policy.pt` 就是从该 `model_19999.pt`
@@ -317,19 +319,28 @@ AS2W-PiperX 复用与 M20 完全相同的 13 维高层遥操接口（`[vx, vy, w
 
 ### 启动命令
 
-AS2W 场景**没有** `front_camera` / `wrist_camera` / `nav_camera` / `arm_camera`，
-因此不能使用 M20 默认的四路鱼眼和底部预览窗口，需要显式关闭：
+AS2W 场景本身不预置 `front_camera` / `wrist_camera` / `nav_camera` / `arm_camera`，
+遥操脚本会按 AS2W 的夹爪坐标系创建腕部相机。HeadMount 版本使用独立任务：
 
 ```powershell
-# 键盘遥操
+# HeadMount 键盘遥操（默认四目理想鱼眼 + 全景拼接）
 conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\teleop_m20_piper_keyboard.py `
-  --task AS2W-PiperX-Teleop-History-v0 `
-  --num_envs 1 --camera-view free --fisheye-rig none
+  --task AS2W-PiperX-HeadMount-Teleop-History-v0 `
+  --num_envs 1 --camera-view free --fisheye-rig four
 
-# VR 遥操（手柄映射与 M20 相同）
+# HeadMount VR 遥操（手柄映射与 M20 相同）
 conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\teleop_m20_piper_vr.py `
-  --task AS2W-PiperX-Teleop-History-v0 `
-  --num_envs 1 --camera-view free --fisheye-rig none
+  --task AS2W-PiperX-HeadMount-Teleop-History-v0 `
+  --num_envs 1 --camera-view free --fisheye-rig four
+```
+
+AS2W 全景默认安装在 `base_link` 车尾上方 `(-0.24, 0.0, 0.28) m`，可用
+`--fisheye-mount-pos X Y Z` 覆盖。前后双目使用：
+
+```powershell
+conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\teleop_m20_piper_keyboard.py `
+  --task AS2W-PiperX-HeadMount-Teleop-History-v0 `
+  --fisheye-rig two
 ```
 
 键位（与 M20 相同）：
@@ -352,11 +363,13 @@ conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\tele
 | 默认站高 | 0.4466 m | 0.51 m |
 | 低层训练高度区间 | 0.33–0.45 m | 0.33–0.55 m |
 | 夹爪行程 | ±0.05 rad（prismatic） | ±0.035 rad |
-| 相机 | 无（只能用 free 视角） | 前视 / 腕部 / 鱼眼 |
+| 相机 | 腕部 + 理想双目/四目鱼眼全景 | 前视 / 腕部 / 鱼眼 |
 
-这些机器人常量全部来自
-`source/rl_training/rl_training/tasks/manager_based/locomotion/velocity/config/wheeled/as2w_piperx/profile.py`，
-遥操 cfg 不重复硬编码。
+> AS2W 条目指普通中部安装版；HeadMount 任务复用相同的腕部相机修正和尾部
+> 理想双目/四目鱼眼拼接，但使用 `AS2W_PiperX_HeadMount` 资产、HeadMount 专用
+> 低层策略与末端几何常量。
+
+普通版与 HeadMount 分别从各自的 `profile.py` 读取机器人常量；遥操 cfg 不重复硬编码。
 
 ### 已验证
 
@@ -367,6 +380,8 @@ conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\tele
 - 机身 height / pitch、夹爪开合（G）均能在 action term 层正确生效；
 - `teleop_m20_piper_keyboard.py --task AS2W-PiperX-Teleop-History-v0 --headless --max-steps 20`
   完整跑通并正常退出。
+- HeadMount：部署态 history 策略导出、13 维动作、四目鱼眼创建、GUI 腕部/全景快照和
+  `--headless --max-steps 2` 均已跑通。
 
 ### 零指令抖动（2026-11-27 修复）
 

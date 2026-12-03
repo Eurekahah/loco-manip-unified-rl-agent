@@ -13,7 +13,7 @@ TOOLS_DIR = Path(__file__).resolve().parents[1] / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from fisheye_cli import add_fisheye_args, validate_fisheye_args
+from fisheye_cli import DEFAULT_FISHEYE_MOUNT_POS, add_fisheye_args, validate_fisheye_args
 from teleop_cli import (
     add_standstill_filter_args,
     apply_standstill_filter_args,
@@ -140,6 +140,22 @@ import rl_training.tasks  # noqa: F401
 from fisheye_profiler import RuntimeProfiler
 from fisheye_teleop import TeleopFisheyeDisplay, add_fisheye_rig
 from fast_teleop import DetailedStepProfiler, FastTeleopStepper
+from rl_training.tasks.manager_based.locomotion.highlevel.config.as2w_piperx_teleop.camera_cfg import (
+    AS2W_PIPERX_FISHEYE_CAMERA_PREFIX,
+    AS2W_PIPERX_PANORAMA_MOUNT_POS,
+    is_as2w_piperx_task,
+    make_as2w_piperx_wrist_camera,
+)
+
+
+def _resolve_fisheye_mount_pos() -> tuple[float, float, float]:
+    """Use the AS2W tail/top mount unless the user explicitly overrides it."""
+    if (
+        is_as2w_piperx_task(args.task)
+        and tuple(args.fisheye_mount_pos) == DEFAULT_FISHEYE_MOUNT_POS
+    ):
+        return AS2W_PIPERX_PANORAMA_MOUNT_POS
+    return tuple(args.fisheye_mount_pos)
 
 
 class _TeleopCameraRig:
@@ -211,18 +227,26 @@ def main():
         nav_cfg.height = max(120, int(args.front_window_height))
         env_cfg.scene.nav_camera = nav_cfg
     if needs_wrist_camera:
-        from rl_training.tasks.manager_based.locomotion.highlevel.config.low_shelf_place.scene_cfg import (
-            make_wrist_camera,
-        )
+        if is_as2w_piperx_task(args.task):
+            arm_cfg = make_as2w_piperx_wrist_camera(
+                width=224,
+                height=224,
+                update_period=0.0,
+            )
+        else:
+            from rl_training.tasks.manager_based.locomotion.highlevel.config.low_shelf_place.scene_cfg import (
+                make_wrist_camera,
+            )
 
-        arm_cfg = make_wrist_camera(
-            width=224,
-            height=224,
-            update_period=0.0,
-        )
+            arm_cfg = make_wrist_camera(
+                width=224,
+                height=224,
+                update_period=0.0,
+            )
         arm_cfg.data_types = ["rgb"]
         env_cfg.scene.arm_camera = arm_cfg
 
+    fisheye_mount_pos = _resolve_fisheye_mount_pos()
     fisheye_spec = add_fisheye_rig(
         env_cfg,
         mode=args.fisheye_rig,
@@ -230,8 +254,13 @@ def main():
         height=args.fisheye_height,
         update_period=args.fisheye_update_period,
         fov_deg=args.fisheye_fov_deg,
-        mount_pos=args.fisheye_mount_pos,
+        mount_pos=fisheye_mount_pos,
         lens_offset=args.fisheye_lens_offset,
+        camera_prefix=(
+            AS2W_PIPERX_FISHEYE_CAMERA_PREFIX
+            if is_as2w_piperx_task(args.task)
+            else "M20"
+        ),
     )
 
     # 第一人称视角下 EE 目标箭头贴近镜头，会遮挡整个画面；遥操不需要该 marker。
