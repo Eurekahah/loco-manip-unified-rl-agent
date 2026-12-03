@@ -2,7 +2,7 @@
 
 **资产**：`deep_robotics_model/AS2W_PiperX_HeadMount_H85D435/`
 
-**输入 CAD**：`deep_robotics_model/前置D435低位版/AS2_H85_D435.step`
+**输入 CAD**：`deep_robotics_model/前置D435低位版/AS2_H85_D435.step`（仅本机保留，不入库）
 
 本次安装的是完整低位平台，不是之前只做 D435 背板的
 `AS2W_PiperX_HeadMount_D435`。原有 `AS2W_PiperX` 和
@@ -14,9 +14,9 @@
 |---|---|
 | `deep_robotics_model/AS2W_PiperX_HeadMount_H85D435/urdf/AS2W_PiperX_HeadMount_H85D435.urdf` | 整机 URDF，31 links / 30 joints |
 | `deep_robotics_model/AS2W_PiperX_HeadMount_H85D435/h85_mass_properties.json` | STEP 质量、CoM、惯量、装配和接触间隙 |
-| `deep_robotics_model/前置D435低位版/urdf/as2_h85_d435_platform.urdf` | 独立平台 + D435 URDF |
+| `deep_robotics_model/AS2W_PiperX_HeadMount_H85D435/urdf/as2_h85_d435_platform.urdf` | 独立平台 + D435 URDF |
 | `scripts/tools/build_as2w_piperx_headmount_h85.py` | 从 STEP 重建资产 |
-| `deep_robotics_model/AS2W_PiperX_HeadMount_H85D435/usd/` | Isaac Sim 自动导入的 USD |
+| `deep_robotics_model/AS2W_PiperX_HeadMount_H85D435/usd/` | Isaac Sim 首次加载自动生成，不入库 |
 
 STEP 共有 48 个实体。本资产纳入结构平台实体
 `[0,1,2,3,4,5,7..21]`、D435 背板 `38` 和 D435 简化包络 `39`。Piper X 臂座实体、
