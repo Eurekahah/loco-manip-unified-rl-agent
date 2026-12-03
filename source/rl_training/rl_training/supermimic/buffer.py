@@ -1,0 +1,115 @@
+"""GPU replay buffer for SuperMimic-style transitions.
+
+History windows are reconstructed from stored states and previous actions
+instead of storing 10 x 70 floats per transition.  This keeps the buffer small
+enough for 4096 environments while preserving the exact deployment history.
+"""
+
+from __future__ import annotations
+
+import torch
+
+
+class ReplayBuffer:
+    """Fixed-size ring buffer laid out as ``(time, env)``."""
+
+    def __init__(
+        self,
+        capacity: int,
+        num_envs: int,
+        device: str | torch.device,
+        state_dim: int,
+        action_dim: int,
+        context_dim: int,
+    ):
+        self.capacity = int(capacity)
+        self.num_envs = int(num_envs)
+        self.device = torch.device(device)
+        self.ptr = 0
+        self.size = 0
+        shape = (self.capacity, self.num_envs)
+        self.state = torch.zeros(shape + (state_dim,), device=self.device)
+        self.next_state = torch.zeros(shape + (state_dim,), device=self.device)
+        self.action = torch.zeros(shape + (action_dim,), device=self.device)
+        self.prev_action = torch.zeros(shape + (action_dim,), device=self.device)
+        self.context = torch.zeros(shape + (context_dim,), device=self.device)
+        self.reward = torch.zeros(shape, device=self.device)
+        self.done = torch.zeros(shape, dtype=torch.bool, device=self.device)
+        self.ep_step = torch.zeros(shape, dtype=torch.long, device=self.device)
+
+    def add(
+        self,
+        state: torch.Tensor,
+        next_state: torch.Tensor,
+        action: torch.Tensor,
+        prev_action: torch.Tensor,
+        context: torch.Tensor,
+        reward: torch.Tensor,
+        done: torch.Tensor,
+        ep_step: torch.Tensor,
+    ) -> None:
+        self.state[self.ptr] = state
+        self.next_state[self.ptr] = next_state
+        self.action[self.ptr] = action
+        self.prev_action[self.ptr] = prev_action
+        self.context[self.ptr] = context
+        self.reward[self.ptr] = reward
+        self.done[self.ptr] = done
+        self.ep_step[self.ptr] = ep_step
+        self.ptr = (self.ptr + 1) % self.capacity
+        self.size = min(self.size + 1, self.capacity)
+
+    def _rows(self, ages: torch.Tensor) -> torch.Tensor:
+        return (self.ptr - self.size + ages) % self.capacity
+
+    def sample_windows(self, batch_size: int, window: int) -> dict[str, torch.Tensor]:
+        """Sample ``(B, window)`` transitions and a validity mask."""
+        if self.size < 2:
+            raise RuntimeError("ReplayBuffer needs at least two transitions")
+        window = max(1, min(int(window), self.size - 1))
+        start = torch.randint(0, self.size - window, (batch_size,), device=self.device)
+        env = torch.randint(0, self.num_envs, (batch_size,), device=self.device)
+        ages = start[:, None] + torch.arange(window, device=self.device)
+        rows = self._rows(ages)
+        envs = env[:, None].expand_as(rows)
+        out = {
+            "state": self.state[rows, envs],
+            "next_state": self.next_state[rows, envs],
+            "action": self.action[rows, envs],
+            "prev_action": self.prev_action[rows, envs],
+            "context": self.context[rows, envs],
+            "reward": self.reward[rows, envs],
+            "done": self.done[rows, envs],
+        }
+        # A transition that ends the episode stores the post-reset next state, so it
+        # cannot be learned. Mask it and every later step of the unrolled window.
+        done = out["done"].float()
+        out["mask"] = torch.cumprod(1.0 - done, dim=1)
+        return out
+
+    def sample_starts(self, batch_size: int, history_length: int) -> dict[str, torch.Tensor]:
+        """Sample imagination starts and their deployment-history windows."""
+        if self.size < 1:
+            raise RuntimeError("ReplayBuffer is empty")
+        age = torch.randint(0, self.size, (batch_size,), device=self.device)
+        env = torch.randint(0, self.num_envs, (batch_size,), device=self.device)
+        row = self._rows(age)
+        ep_step = self.ep_step[row, env].long()
+
+        back = torch.arange(history_length - 1, -1, -1, device=self.device)
+        back = torch.minimum(back.unsqueeze(0), ep_step.unsqueeze(-1))
+        back = torch.minimum(back, age.unsqueeze(-1))
+        hist_rows = self._rows(age.unsqueeze(-1) - back)
+        hist_envs = env.unsqueeze(-1).expand_as(hist_rows)
+
+        return {
+            "state": self.state[row, env],
+            "prev_action": self.prev_action[row, env],
+            "context": self.context[row, env],
+            "ep_step": ep_step,
+            "hist_state": self.state[hist_rows, hist_envs],
+            "hist_prev_action": self.prev_action[hist_rows, hist_envs],
+        }
+
+
+__all__ = ["ReplayBuffer"]

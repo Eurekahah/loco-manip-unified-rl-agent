@@ -523,6 +523,39 @@ def feet_stumble(env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg) -> torch.Te
     return reward
 
 
+def feet_clearance(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    nominal_foot_height: float = -0.3692,
+    min_clearance: float = 0.02,
+    max_clearance: float = 0.12,
+) -> torch.Tensor:
+    """Reward swing feet that lift above the nominal stance height.
+
+    The foot height is measured in the body frame relative to ``nominal_foot_height``
+    (wheel center height minus base height for AS2W). Only feet that are **not** in
+    contact contribute, and the contribution saturates at ``max_clearance`` so the
+    term cannot be gamed by jumping. On flat ground the nominal rolling height gives
+    exactly zero reward (and no penalty), which keeps this shaping local to stairs.
+    """
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    asset: RigidObject = env.scene[asset_cfg.name]
+    contact_forces = contact_sensor.data.net_forces_w_history[:, :, sensor_cfg.body_ids, :]
+    in_contact = contact_forces.norm(dim=-1).amax(dim=1) > 1.0
+
+    foot_offset_w = asset.data.body_pos_w[:, asset_cfg.body_ids, :] - asset.data.root_pos_w[:, None, :]
+    root_quat = asset.data.root_quat_w[:, None, :].expand(-1, len(asset_cfg.body_ids), -1)
+    foot_pos_b = math_utils.quat_apply_inverse(root_quat, foot_offset_w)
+    clearance = foot_pos_b[:, :, 2] - nominal_foot_height
+    clearance = torch.clamp(clearance - min_clearance, min=0.0, max=max_clearance)
+    reward = torch.sum(clearance * (~in_contact).float(), dim=1)
+    # no reward for zero command
+    reward *= torch.norm(env.command_manager.get_command(command_name), dim=1) > 0.1
+    return reward
+
+
 def feet_distance_y_exp(
     env: ManagerBasedRLEnv, stance_width: float, std: float, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
 ) -> torch.Tensor:
