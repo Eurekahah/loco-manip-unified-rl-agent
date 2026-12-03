@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import torch
 from typing import TYPE_CHECKING
 
@@ -17,6 +19,23 @@ from isaaclab.managers.manager_base import ManagerTermBase
 from isaaclab.managers.manager_term_cfg import ObservationTermCfg
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv, ManagerBasedRLEnv
+
+
+# ── 诊断输出编码保护 ─────────────────────────────────────────────────────────
+# Windows 默认控制台 / 重定向常见 ``gbk``（cp936），诸如圆圈数字、emoji、数学箭头
+# 等字符无法
+# 编码，``print`` 会抛 ``UnicodeEncodeError``，进而让整个 env 创建失败。这里只放宽
+# **错误处理策略**、不改变编码：UTF-8 终端仍原样输出，非 UTF-8 终端对不可编码字符
+# 退化为 ``\uXXXX`` 转义，绝不崩溃。放在模块导入期执行，一次性覆盖本模块（以及进程
+# 后续）的所有诊断输出。
+for _stream in (sys.stdout, sys.stderr):
+    _reconfigure = getattr(_stream, "reconfigure", None)
+    if _reconfigure is not None:
+        try:
+            _reconfigure(errors="backslashreplace")
+        except (ValueError, OSError):
+            pass
+del _stream
 
 
 def standstill_cmd_mask(
@@ -44,7 +63,7 @@ def joint_pos_rel_without_wheel(
 ) -> torch.Tensor:
     """The joint positions of the asset w.r.t. the default joint positions.(Without the wheel joints)
 
-    ⚠️ 索引空间（known_issues #1 / #16）：``wheel_asset_cfg.joint_ids`` 是 articulation 的
+    [WARN] 索引空间（known_issues #1 / #16）：``wheel_asset_cfg.joint_ids`` 是 articulation 的
     **原生 joint id**，而 ``joint_pos_rel`` 的列是 ``asset_cfg.joint_ids`` 重排后的顺序 ——
     两者只有在"列序 == 原生序"（即调用方传 ``joint_names=[".*"]`` 且 ``preserve_order``
     不改变顺序）时才等价。这里把这个前提显式断言出来，避免又出现"清错了关节"
@@ -94,7 +113,7 @@ def check_policy_layout(
 ) -> None:
     """启动期打印低层 policy 的观测/动作布局，并断言"actions 观测宽度 == 动作总维度"。
 
-    known_issues ⑯（低层侧）：``mdp.last_action`` 观测的宽度就是
+    known_issues #16（低层侧）：``mdp.last_action`` 观测的宽度就是
     ``action_manager.total_action_dim``，所以**任何** action term 维度变化都会改变 policy
     观测布局、静默让旧 checkpoint 失效（历史上 ``ee_ik`` 从 7 维变 0 维就是这么废掉一批
     checkpoint 的）。在 env 创建时把布局打印出来 + 断言这条不变量，比等到加载 checkpoint
@@ -112,7 +131,7 @@ def check_policy_layout(
             n *= int(s)
         return n
 
-    print("[layout-check] 低层 policy 布局（known_issues ⑯）:")
+    print("[layout-check] 低层 policy 布局（known_issues #16）:")
     for gname in obs_mgr.active_terms.keys():
         names = obs_mgr.active_terms[gname]
         dims = obs_mgr.group_obs_term_dim[gname]
@@ -123,7 +142,7 @@ def check_policy_layout(
         print(f"  - 动作项 '{tname}'：{term.action_dim} 维")
     print(f"  - 动作总维度 = {total_action_dim}")
 
-    # ── known_issues ⑱：接触传感器的 body 顺序 ≠ articulation body 顺序 ─────────────
+    # ── known_issues #18：接触传感器的 body 顺序 ≠ articulation body 顺序 ─────────────
     # `ContactSensor.data.net_forces_w[:, i]` 的 i 是**传感器自己的行序**，而
     # `Articulation.data.body_*` 用 articulation 行序 —— 两套不一样。历史上"臂/夹爪
     # 持续 90 N"的误判就是这么来的（见 DEFECT_LOG_zh.md 第三节）。这里启动期把两个顺序
@@ -137,11 +156,11 @@ def check_policy_layout(
         print(
             f"[layout-check] 接触传感器 body 数 {len(sensor_bodies)}；与 articulation "
             f"（{len(artic_bodies)} 个 body）{'顺序一致' if same_order else '**顺序不同**'}"
-            f"（known_issues ⑱：归因一律按名字，别按下标）"
+            f"（known_issues #18：归因一律按名字，别按下标）"
         )
         missing = [b for b in sensor_bodies if b not in artic_bodies]
         if missing:
-            print(f"[layout-check] ⚠️ 传感器里有 articulation 不存在的 body 名：{missing[:5]}"
+            print(f"[layout-check] [WARN] 传感器里有 articulation 不存在的 body 名：{missing[:5]}"
                   "（按名字归因会失败，请核对 contact_forces.prim_path）")
         else:
             idx = {b: i for i, b in enumerate(sensor_bodies)}

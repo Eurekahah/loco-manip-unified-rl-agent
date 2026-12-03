@@ -178,3 +178,13 @@ class AS2WPiperXStandstillAnchorPPORunnerCfg(AS2WPiperXHistoryPPORunnerCfg):
             "logs/rsl_rl/history_anchor_as2w_piperx/"
             "2026-11-26_21-45-28_remote4096_20k/model_19999.pt"
         )
+
+
+@configclass
+class AS2WPiperXStairPPORunnerCfg(AS2WPiperXHistoryPPORunnerCfg):
+    """楼梯任务 runner：网络 / 算法 / 训练超参与平地完全一致。
+
+    只覆盖 ``experiment_name``，把楼梯 run 与平地 run 的日志目录分开。
+    """
+
+    experiment_name = "history_anchor_as2w_piperx_stairs"
