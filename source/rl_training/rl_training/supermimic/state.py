@@ -27,6 +27,22 @@ from typing import Sequence
 import torch
 
 
+GOAL_MODE_DIMS = {
+    "velocity": 6,
+    "waypoint": 9,
+}
+
+
+def goal_dim_for_mode(mode: str) -> int:
+    """Number of values stored for each future goal frame."""
+    try:
+        return GOAL_MODE_DIMS[mode]
+    except KeyError as exc:
+        raise ValueError(
+            f"unknown goal mode {mode!r}; expected one of {sorted(GOAL_MODE_DIMS)}"
+        ) from exc
+
+
 @dataclass(frozen=True)
 class StateLayout:
     """Slice layout for the compact physical state."""
@@ -172,23 +188,187 @@ def policy_obs_from_state(
     )
 
 
+def command_goal_trajectory(
+    state: torch.Tensor,
+    context: torch.Tensor,
+    layout: StateLayout,
+    context_layout: ContextLayout,
+    goal_length: int,
+    ramp_steps: int = 8,
+) -> torch.Tensor:
+    """Legacy velocity-ramp goal in the current body frame.
+
+    Velocity ramps from the measured state toward the command over
+    ``ramp_steps``. Posture terms hold the commanded values. The returned
+    ``(..., goal_length, 6)`` tensor uses
+    ``[vx, vy, wz, height, pitch, roll]`` ordering.
+    """
+    if goal_length <= 0:
+        return torch.empty(*state.shape[:-1], 0, 6, device=state.device, dtype=state.dtype)
+
+    s = layout.split(state)
+    command = context[..., context_layout.command]
+    body_pose = context[..., context_layout.body_pose]
+    alpha = (
+        torch.arange(1, goal_length + 1, device=state.device, dtype=state.dtype)
+        / max(int(ramp_steps), 1)
+    ).clamp_max(1.0)
+    alpha = alpha.view(*([1] * (state.ndim - 1)), goal_length, 1)
+
+    lin_start = s["lin_vel"][..., :2].unsqueeze(-2)
+    lin_target = command[..., :2].unsqueeze(-2)
+    lin_goal = lin_start + alpha * (lin_target - lin_start)
+
+    ang_start = s["ang_vel"][..., 2:3].unsqueeze(-2)
+    ang_target = command[..., 2:3].unsqueeze(-2)
+    ang_goal = ang_start + alpha * (ang_target - ang_start)
+
+    pose_goal = body_pose.unsqueeze(-2).expand(*body_pose.shape[:-1], goal_length, 3)
+    return torch.cat([lin_goal, ang_goal, pose_goal], dim=-1)
+
+
+def waypoint_goal_trajectory(
+    state: torch.Tensor,
+    context: torch.Tensor,
+    layout: StateLayout,
+    context_layout: ContextLayout,
+    goal_length: int,
+    goal_stride: int = 5,
+    ramp_steps: int = 8,
+    step_dt: float = 0.02,
+) -> torch.Tensor:
+    """Roll a smooth local trajectory from the state toward a command waypoint.
+
+    The command gives the terminal waypoint velocity ``[vx, vy, wz]`` and body
+    pose ``[height, pitch, roll]``. A smoothstep velocity ramp is integrated in
+    the current heading frame to produce ``goal_length`` future frames. Each
+    frame is::
+
+        [vx, vy, wz, x, y, yaw, height, pitch, roll]
+
+    ``goal_stride`` is measured in control steps, so the default ``10 x 5``
+    window covers about 1 s at 50 Hz. Positions start at zero in the robot's
+    current frame; the final frame is the planned local waypoint.
+    """
+    dim = goal_dim_for_mode("waypoint")
+    if goal_length <= 0:
+        return torch.empty(*state.shape[:-1], 0, dim, device=state.device, dtype=state.dtype)
+
+    stride = max(int(goal_stride), 1)
+    total_steps = goal_length * stride
+    s = layout.split(state)
+    command = context[..., context_layout.command]
+    body_pose = context[..., context_layout.body_pose]
+
+    def smooth_ramp(start: torch.Tensor, target: torch.Tensor, width: int) -> torch.Tensor:
+        steps = torch.arange(1, total_steps + 1, device=state.device, dtype=state.dtype)
+        alpha = (steps / max(width, 1)).clamp(0.0, 1.0)
+        alpha = alpha * alpha * (3.0 - 2.0 * alpha)
+        alpha = alpha.view(*([1] * (start.ndim - 1)), total_steps)
+        return start.unsqueeze(-1) + alpha * (target - start).unsqueeze(-1)
+
+    vx = smooth_ramp(s["lin_vel"][..., 0], command[..., 0], ramp_steps)
+    vy = smooth_ramp(s["lin_vel"][..., 1], command[..., 1], ramp_steps)
+    wz = smooth_ramp(s["ang_vel"][..., 2], command[..., 2], ramp_steps)
+
+    gravity = s["gravity"]
+    gravity = gravity / gravity.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    current_pitch = torch.asin(gravity[..., 0].clamp(-1.0, 1.0))
+    current_roll = torch.atan2(-gravity[..., 1], -gravity[..., 2])
+    height = smooth_ramp(s["body_height"][..., 0], body_pose[..., 0], ramp_steps)
+    pitch = smooth_ramp(current_pitch, body_pose[..., 1], ramp_steps)
+    roll = smooth_ramp(current_roll, body_pose[..., 2], ramp_steps)
+
+    wz_prev = torch.cat([s["ang_vel"][..., 2:3], wz[..., :-1]], dim=-1)
+    yaw_all = torch.cumsum(0.5 * (wz + wz_prev) * float(step_dt), dim=-1)
+
+    # Integrate position in the frame of the current robot heading. This
+    # preserves the curvature of turning commands while keeping the reference
+    # independent of global world coordinates.
+    vx_world = torch.cos(yaw_all) * vx - torch.sin(yaw_all) * vy
+    vy_world = torch.sin(yaw_all) * vx + torch.cos(yaw_all) * vy
+    vx_prev = torch.cat([s["lin_vel"][..., 0:1], vx_world[..., :-1]], dim=-1)
+    vy_prev = torch.cat([s["lin_vel"][..., 1:2], vy_world[..., :-1]], dim=-1)
+    x = torch.cumsum(0.5 * (vx_world + vx_prev) * float(step_dt), dim=-1)
+    y = torch.cumsum(0.5 * (vy_world + vy_prev) * float(step_dt), dim=-1)
+
+    # Sample the future window at the same strided cadence as the official
+    # motion goal (10 frames, five control steps apart by default).
+    indices = (torch.arange(goal_length, device=state.device) + 1) * stride - 1
+    return torch.stack(
+        [
+            vx[..., indices],
+            vy[..., indices],
+            wz[..., indices],
+            x[..., indices],
+            y[..., indices],
+            yaw_all[..., indices],
+            height[..., indices],
+            pitch[..., indices],
+            roll[..., indices],
+        ],
+        dim=-1,
+    )
+
+
+def goal_trajectory(
+    state: torch.Tensor,
+    context: torch.Tensor,
+    layout: StateLayout,
+    context_layout: ContextLayout,
+    goal_length: int,
+    mode: str = "waypoint",
+    ramp_steps: int = 8,
+    goal_stride: int = 5,
+    step_dt: float = 0.02,
+) -> torch.Tensor:
+    """Build the configured future-goal representation."""
+    if mode == "velocity":
+        return command_goal_trajectory(
+            state,
+            context,
+            layout,
+            context_layout,
+            goal_length,
+            ramp_steps,
+        )
+    if mode == "waypoint":
+        return waypoint_goal_trajectory(
+            state,
+            context,
+            layout,
+            context_layout,
+            goal_length,
+            goal_stride,
+            ramp_steps,
+            step_dt,
+        )
+    raise ValueError(f"unknown goal mode {mode!r}")
+
+
 def history_step_from_state(
     state: torch.Tensor,
     prev_action: torch.Tensor,
     layout: StateLayout,
+    wheel_ids: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Reconstruct one 70-D adaptation-history frame."""
     s = layout.split(state)
-    return torch.cat([s["ang_vel"], s["gravity"], s["joint_pos"], s["joint_vel"], prev_action], dim=-1)
+    joint_pos = _zero_wheels(s["joint_pos"], wheel_ids)
+    return torch.cat([s["ang_vel"], s["gravity"], joint_pos, s["joint_vel"], prev_action], dim=-1)
 
 
 def history_window_from_states(
     states: torch.Tensor,
     prev_actions: torch.Tensor,
     layout: StateLayout,
+    wheel_ids: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Build ``(B, H, history_step_dim)`` from a state/action window."""
-    steps = [history_step_from_state(states[:, i], prev_actions[:, i], layout) for i in range(states.shape[1])]
+    steps = [
+        history_step_from_state(states[:, i], prev_actions[:, i], layout, wheel_ids)
+        for i in range(states.shape[1])
+    ]
     return torch.stack(steps, dim=1)
 
 
@@ -219,8 +399,12 @@ def sanitize_state(
 __all__ = [
     "ContextLayout",
     "StateLayout",
+    "command_goal_trajectory",
+    "goal_dim_for_mode",
+    "goal_trajectory",
     "history_step_from_state",
     "history_window_from_states",
     "policy_obs_from_state",
     "sanitize_state",
+    "waypoint_goal_trajectory",
 ]

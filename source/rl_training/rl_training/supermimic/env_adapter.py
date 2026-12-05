@@ -56,19 +56,29 @@ class AS2WPiperXAdapter:
             self.joint_names = list(names)
 
         self.wheel_joint_ids = [i for i, name in enumerate(self.joint_names) if re.fullmatch(wheel_joint_regex, name)]
+        self.wheel_action_ids = self._find_wheel_action_ids()
+        self.leg_action_ids = [
+            index for index in range(state_layout.num_actions) if index not in self.wheel_action_ids
+        ]
         body_ids, _ = self.robot.find_bodies([wheel_body_regex], preserve_order=True)
         self.wheel_body_ids = torch.as_tensor(body_ids, device=self.device, dtype=torch.long)
         self.prev_action = torch.zeros(self.num_envs, state_layout.num_actions, device=self.device)
         self._fallback_history: torch.Tensor | None = None
+        self._clean_history: torch.Tensor | None = None
 
     def reset(self) -> Any:
         result = self.env.reset()
         obs = result[0] if isinstance(result, tuple) else result
         self.prev_action.zero_()
         self._fallback_history = None
+        self._clean_history = None
         return obs
 
-    def step(self, action: torch.Tensor) -> tuple[Any, torch.Tensor, torch.Tensor, dict]:
+    def step(
+        self, action: torch.Tensor, clean_action: torch.Tensor | None = None
+    ) -> tuple[Any, torch.Tensor, torch.Tensor, dict]:
+        if clean_action is None:
+            clean_action = action
         result = self.env.step(action)
         if len(result) == 5:
             obs, reward, terminated, truncated, info = result
@@ -78,13 +88,16 @@ class AS2WPiperXAdapter:
         else:
             raise RuntimeError(f"Unsupported env.step return arity: {len(result)}")
 
-        self.prev_action = action.detach().clone()
+        self.prev_action = clean_action.detach().clone()
         self.prev_action[done.bool()] = 0.0
+        self._advance_clean_history(obs, clean_action, done.bool())
         return obs, reward, done.bool(), info
 
     def state(self) -> torch.Tensor:
         data = self.robot.data
         joint_pos = data.joint_pos[:, self.joint_ids] - data.default_joint_pos[:, self.joint_ids]
+        joint_pos = joint_pos.clone()
+        joint_pos[:, self.wheel_joint_ids] = 0.0
         joint_vel = data.joint_vel[:, self.joint_ids]
         if self.wheel_body_ids.numel() > 0:
             wheel_z = data.body_pos_w[:, self.wheel_body_ids, 2].mean(dim=1)
@@ -112,6 +125,9 @@ class AS2WPiperXAdapter:
     def policy_obs(self, obs: Any) -> torch.Tensor:
         policy = _obs_get(obs, "policy")
         if policy is not None:
+            policy = policy.clone()
+            action_start = 6 + 3 + 2 * self.state_layout.num_joints
+            policy[..., action_start : action_start + self.state_layout.num_actions] = self.prev_action
             return policy
         return policy_obs_from_state(
             self.state(),
@@ -125,19 +141,75 @@ class AS2WPiperXAdapter:
     def history(self, obs: Any) -> torch.Tensor:
         history = _obs_get(obs, "history")
         if history is not None:
-            return history
-        step = history_step_from_state(self.state(), self.prev_action, self.state_layout)
+            if self._clean_history is None:
+                clean = history.reshape(self.num_envs, 10, -1).clone()
+                clean[..., [6 + index for index in self.wheel_joint_ids]] = 0.0
+                clean[..., -self.state_layout.num_actions :] = self.prev_action.unsqueeze(1)
+                self._clean_history = clean
+            return self._clean_history.flatten(1)
+        step = history_step_from_state(
+            self.state(), self.prev_action, self.state_layout, self.wheel_joint_ids
+        )
         if self._fallback_history is None:
             self._fallback_history = step.unsqueeze(1).expand(-1, 10, -1).clone()
         else:
             self._fallback_history = torch.cat([self._fallback_history[:, 1:], step.unsqueeze(1)], dim=1)
         return self._fallback_history.flatten(1)
 
+    def teacher_history(self, obs: Any) -> torch.Tensor:
+        """Return the unmodified environment history expected by the PPO teacher."""
+        history = _obs_get(obs, "history")
+        if history is None:
+            raise RuntimeError("The PPO teacher requires the environment 'history' observation group")
+        return history
+
+    def _advance_clean_history(
+        self, obs: Any, clean_action: torch.Tensor, done: torch.Tensor
+    ) -> None:
+        history = _obs_get(obs, "history")
+        if history is None:
+            return
+        clean = history.reshape(self.num_envs, 10, -1)
+        latest = clean[:, -1].clone()
+        latest[..., [6 + index for index in self.wheel_joint_ids]] = 0.0
+        hist_action = clean_action.clone()
+        hist_action[done] = 0.0
+        latest[..., -self.state_layout.num_actions :] = hist_action
+        if self._clean_history is None:
+            self._clean_history = clean.clone()
+            self._clean_history[..., -self.state_layout.num_actions :] = self.prev_action.unsqueeze(1)
+        shifted = torch.cat([self._clean_history[:, 1:], latest.unsqueeze(1)], dim=1)
+        reset_hist = latest.unsqueeze(1).expand(-1, 10, -1)
+        self._clean_history = torch.where(done[:, None, None], reset_hist, shifted)
+
     def _command(self, name: str, dim: int) -> torch.Tensor:
         try:
             return self.env.command_manager.get_command(name)
         except (KeyError, AttributeError):
             return torch.zeros(self.num_envs, dim, device=self.device)
+
+    def _find_wheel_action_ids(self) -> list[int]:
+        """Map wheel joints to positions in the concatenated policy action."""
+        wheel_joints = set(self.wheel_joint_ids)
+        wheel_action_ids: list[int] = []
+        action_offset = 0
+        for term_name in self.env.action_manager.active_terms:
+            term = self.env.action_manager.get_term(term_name)
+            if term.action_dim == 0:
+                continue
+            term_joint_names = getattr(term, "joint_names", [])
+            term_joint_ids = [self.joint_names.index(name) for name in term_joint_names if name in self.joint_names]
+            if not term_joint_ids:
+                term_joint_ids = list(getattr(term, "_joint_ids", []))
+            if term_joint_ids and all(index in wheel_joints for index in term_joint_ids):
+                wheel_action_ids.extend(range(action_offset, action_offset + term.action_dim))
+            action_offset += term.action_dim
+        if len(wheel_action_ids) != len(self.wheel_joint_ids):
+            raise RuntimeError(
+                "Could not map wheel joints to policy-action dimensions: "
+                f"wheel_joints={self.wheel_joint_ids}, wheel_actions={wheel_action_ids}"
+            )
+        return wheel_action_ids
 
     @property
     def episode_step(self) -> torch.Tensor:
@@ -152,6 +224,42 @@ class AS2WPiperXAdapter:
             limits = limits[0]
             default = default[0]
         return limits - default.unsqueeze(-1)
+
+    def action_scale_offset(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the environment's raw-action to actuator-target transform."""
+        scales: list[torch.Tensor] = []
+        offsets: list[torch.Tensor] = []
+        for name in self.env.action_manager.active_terms:
+            term = self.env.action_manager.get_term(name)
+            if term.action_dim == 0:
+                continue
+            scale = getattr(term, "_scale", None)
+            offset = getattr(term, "_offset", None)
+            if scale is None or offset is None:
+                raise RuntimeError(f"Action term {name!r} does not expose scale/offset")
+            scale = torch.as_tensor(scale, dtype=torch.float32, device=self.device)
+            offset = torch.as_tensor(offset, dtype=torch.float32, device=self.device)
+            if scale.ndim > 1:
+                scale = scale[0]
+            if offset.ndim > 1:
+                offset = offset[0]
+            if scale.numel() == 1:
+                scale = scale.expand(term.action_dim)
+            if offset.numel() == 1:
+                offset = offset.expand(term.action_dim)
+            if scale.numel() != term.action_dim or offset.numel() != term.action_dim:
+                raise RuntimeError(
+                    f"Action term {name!r} has dim={term.action_dim}, "
+                    f"scale={scale.numel()}, offset={offset.numel()}"
+                )
+            scales.append(scale.reshape(-1))
+            offsets.append(offset.reshape(-1))
+        if not scales:
+            return (
+                torch.ones(self.state_layout.num_actions, device=self.device),
+                torch.zeros(self.state_layout.num_actions, device=self.device),
+            )
+        return torch.cat(scales), torch.cat(offsets)
 
 
 __all__ = ["AS2WPiperXAdapter"]

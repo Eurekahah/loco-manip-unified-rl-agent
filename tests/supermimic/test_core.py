@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 import torch
+import torch.nn as nn
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -14,12 +16,18 @@ sys.path.insert(0, str(ROOT / "source" / "rl_training" / "rl_training"))
 from supermimic.buffer import ReplayBuffer  # noqa: E402
 from supermimic.models import Critic, HistoryActor, WorldModel  # noqa: E402
 from supermimic.rewards import RewardWeights, termination_prob, velocity_reward  # noqa: E402
+from supermimic.trainer import SupermimicTrainer  # noqa: E402
 from supermimic.state import (  # noqa: E402
     ContextLayout,
     StateLayout,
+    command_goal_trajectory,
+    goal_dim_for_mode,
+    goal_trajectory,
+    history_step_from_state,
     history_window_from_states,
     policy_obs_from_state,
     sanitize_state,
+    waypoint_goal_trajectory,
 )
 
 
@@ -75,6 +83,108 @@ def test_policy_obs_zeroes_wheels():
     assert not torch.allclose(joint_obs[:, non_wheel], torch.zeros(2, len(non_wheel)))
 
 
+def test_history_zeroes_unbounded_wheel_positions():
+    layout = _layout()
+    state = torch.zeros(2, layout.state_dim)
+    state[:, layout.joint_pos] = 0.2
+    state[:, [layout.joint_pos.start + index for index in WHEELS]] = 123.0
+    prev_action = torch.zeros(2, NUM_ACTIONS)
+    step = history_step_from_state(state, prev_action, layout, WHEELS)
+    wheel_positions = [6 + index for index in WHEELS]
+    assert torch.allclose(step[:, wheel_positions], torch.zeros(2, len(WHEELS)))
+    non_wheel_positions = [
+        index for index in range(6, 6 + NUM_JOINTS) if index not in wheel_positions
+    ]
+    assert torch.allclose(step[:, non_wheel_positions], torch.full((2, len(non_wheel_positions)), 0.2))
+
+
+def test_command_goal_trajectory_ramps_velocity_and_holds_pose():
+    layout, context_layout = _layout(), _context_layout()
+    state = torch.zeros(2, layout.state_dim)
+    context = torch.zeros(2, context_layout.context_dim)
+    context[:, 0] = 1.0
+    context[:, 1] = -0.5
+    context[:, 2] = 0.4
+    context[:, 3:6] = torch.tensor([0.35, 0.1, -0.05])
+
+    goal = command_goal_trajectory(
+        state,
+        context,
+        layout,
+        context_layout,
+        goal_length=10,
+        ramp_steps=5,
+    )
+
+    assert goal.shape == (2, 10, 6)
+    assert torch.allclose(goal[:, 0, 0], torch.full((2,), 0.2))
+    assert torch.allclose(goal[:, 4, 0], torch.ones(2))
+    assert torch.allclose(goal[:, 9, :3], context[:, :3])
+    assert torch.allclose(goal[..., 3:], context[:, None, 3:6].expand(-1, 10, -1))
+
+
+def test_waypoint_goal_trajectory_plans_local_future_path():
+    layout, context_layout = _layout(), _context_layout()
+    state = torch.zeros(2, layout.state_dim)
+    state[:, layout.body_height] = 0.45
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    context = torch.zeros(2, context_layout.context_dim)
+    context[:, context_layout.command] = torch.tensor([0.5, 0.0, 0.0])
+    context[:, context_layout.body_pose] = torch.tensor([0.5, 0.1, 0.0])
+
+    goal = waypoint_goal_trajectory(
+        state,
+        context,
+        layout,
+        context_layout,
+        goal_length=10,
+        goal_stride=5,
+        ramp_steps=8,
+        step_dt=0.02,
+    )
+
+    assert goal.shape == (2, 10, goal_dim_for_mode("waypoint"))
+    assert torch.all(goal[:, -1, 3] > 0.0)
+    assert torch.allclose(goal[:, -1, 0], torch.full((2,), 0.5))
+    assert torch.allclose(goal[:, -1, 2], torch.zeros(2))
+    assert torch.allclose(goal[:, -1, 6], torch.full((2,), 0.5))
+    assert torch.allclose(goal[:, -1, 7], torch.full((2,), 0.1), atol=1e-6)
+
+
+def test_waypoint_goal_trajectory_curves_for_yaw_command():
+    layout, context_layout = _layout(), _context_layout()
+    state = torch.zeros(1, layout.state_dim)
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    context = torch.zeros(1, context_layout.context_dim)
+    context[:, context_layout.command] = torch.tensor([0.5, 0.0, 1.0])
+    context[:, context_layout.body_pose] = torch.tensor([0.5, 0.0, 0.0])
+
+    goal = goal_trajectory(
+        state,
+        context,
+        layout,
+        context_layout,
+        goal_length=10,
+        mode="waypoint",
+        ramp_steps=2,
+        goal_stride=5,
+        step_dt=0.02,
+    )
+
+    assert goal[0, -1, 5].item() > 0.0
+    assert goal[0, -1, 4].item() > 0.0
+    legacy = goal_trajectory(
+        state,
+        context,
+        layout,
+        context_layout,
+        goal_length=10,
+        mode="velocity",
+        ramp_steps=2,
+    )
+    assert legacy.shape == (1, 10, goal_dim_for_mode("velocity"))
+
+
 def test_world_model_forward_backward():
     model = WorldModel(58, NUM_ACTIONS, 67, hidden=(32, 32))
     state = torch.randn(4, 58)
@@ -87,6 +197,37 @@ def test_world_model_forward_backward():
     assert all(p.grad is not None for p in model.parameters())
 
 
+def test_world_model_processes_action_scale_before_normalization():
+    action = torch.tensor([[0.5, -0.5]])
+    scale = torch.tensor([2.0, 4.0])
+    offset = torch.tensor([1.0, -1.0])
+    model = WorldModel(
+        58,
+        2,
+        67,
+        hidden=(8,),
+        action_scale=scale,
+        action_offset=offset,
+    )
+
+    assert torch.allclose(model.proc(action), torch.tensor([[2.0, -3.0]]))
+
+
+def test_world_model_normalizers_ignore_masked_transitions():
+    model = WorldModel(58, NUM_ACTIONS, 67, hidden=(32, 32))
+    state = torch.zeros(4, 58)
+    action = torch.zeros(4, NUM_ACTIONS)
+    context = torch.zeros(4, 67)
+    next_state = torch.zeros(4, 58)
+    next_state[0] = 100.0  # reset teleport, must be ignored
+    next_state[1:] = 0.1
+
+    model.update_normalizers(state, action, context, action, next_state, mask=torch.tensor([False, True, True, True]))
+
+    assert torch.allclose(model.target_norm.mean, torch.full((58,), 0.1))
+    assert model.target_norm.count.item() == 3
+
+
 def test_history_actor_forward_backward():
     actor = HistoryActor(
         obs_dim=83,
@@ -94,11 +235,31 @@ def test_history_actor_forward_backward():
         history_length=10,
         history_step_dim=70,
         hidden=(32, 32),
-        encoder_channels=(16, 16),
     )
     out = actor(torch.randn(4, 83), torch.randn(4, 700))
     assert out.shape == (4, NUM_ACTIONS)
+    assert out.abs().max() <= 3.0
     out.square().mean().backward()
+
+
+def test_history_actor_accepts_future_goal_trajectory():
+    actor = HistoryActor(
+        obs_dim=83,
+        action_dim=NUM_ACTIONS,
+        history_length=10,
+        history_step_dim=70,
+        hidden=(32, 32),
+        goal_length=10,
+        goal_dim=6,
+    )
+    obs = torch.zeros(4, 83)
+    history = torch.zeros(4, 700)
+    goal_a = torch.zeros(4, 10, 6)
+    goal_b = goal_a.clone()
+    goal_b[..., 0] = 1.0
+    out_a = actor(obs, history, goal_a.flatten(1))
+    out_b = actor(obs, history, goal_b.flatten(1))
+    assert not torch.allclose(out_a, out_b)
 
 
 def test_history_actor_trace():
@@ -108,7 +269,6 @@ def test_history_actor_trace():
         history_length=10,
         history_step_dim=70,
         hidden=(32, 32),
-        encoder_channels=(16, 16),
     )
     actor.eval()
     traced = torch.jit.trace(actor, (torch.zeros(1, 83), torch.zeros(1, 700)))
@@ -116,11 +276,214 @@ def test_history_actor_trace():
     assert out.shape == (1, NUM_ACTIONS)
 
 
+def test_history_actor_uses_all_history_frames():
+    actor = HistoryActor(
+        obs_dim=83,
+        action_dim=NUM_ACTIONS,
+        history_length=10,
+        history_step_dim=70,
+        hidden=(32, 32),
+    )
+    obs = torch.zeros(1, 83)
+    history_a = torch.zeros(1, 700)
+    history_b = history_a.clone()
+    history_b[:, -70:] = 0.5
+
+    assert not torch.allclose(actor(obs, history_a), actor(obs, history_b))
+
+
+def test_history_actor_can_mask_held_leg_actions():
+    action_mask = torch.zeros(NUM_ACTIONS)
+    action_mask[12:16] = 1.0
+    actor = HistoryActor(
+        obs_dim=83,
+        action_dim=NUM_ACTIONS,
+        history_length=10,
+        history_step_dim=70,
+        hidden=(32, 32),
+        action_mask=action_mask,
+    )
+    out = actor(torch.randn(4, 83), torch.randn(4, 700))
+    assert torch.allclose(out[:, :12], torch.zeros(4, 12))
+    assert out[:, 12:16].abs().sum() > 0
+
+
+def test_actor_gets_bptt_gradient_through_world_model():
+    layout, context_layout = _layout(), _context_layout()
+    actor = HistoryActor(
+        obs_dim=83,
+        action_dim=NUM_ACTIONS,
+        history_length=10,
+        history_step_dim=70,
+        hidden=(32, 32),
+    )
+    world_model = WorldModel(58, NUM_ACTIONS, 67, hidden=(32, 32))
+    world_model.eval()
+    world_model.requires_grad_(False)
+
+    batch = 4
+    state = torch.zeros(batch, layout.state_dim)
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    context = torch.zeros(batch, context_layout.context_dim)
+    context[:, context_layout.command] = torch.tensor([0.5, 0.0, 0.0])
+    prev_action = torch.zeros(batch, NUM_ACTIONS)
+    history = torch.zeros(batch, 10, layout.history_step_dim)
+    policy_obs = policy_obs_from_state(
+        state, context, prev_action, layout, context_layout, wheel_ids=WHEELS
+    )
+
+    returns = torch.zeros(batch)
+    survival = torch.ones(batch)
+    actions = []
+    for t in range(2):
+        action = actor(policy_obs, history.flatten(1))
+        action.retain_grad()
+        next_state = sanitize_state(
+            world_model(state, action, context, prev_action), layout
+        )
+        reward = velocity_reward(
+            state,
+            next_state,
+            action,
+            prev_action,
+            context,
+            layout,
+            context_layout,
+            RewardWeights(),
+            step_dt=0.02,
+            wheel_ids=WHEELS,
+        )
+        returns = returns + (0.9**t) * survival * reward
+        survival = survival * (1.0 - termination_prob(next_state, layout))
+        history = torch.cat(
+            [
+                history[:, 1:],
+                history_step_from_state(next_state, action, layout).unsqueeze(1),
+            ],
+            dim=1,
+        )
+        policy_obs = policy_obs_from_state(
+            next_state, context, action, layout, context_layout, wheel_ids=WHEELS
+        )
+        state, prev_action = next_state, action
+        actions.append(action)
+
+    (-returns.mean()).backward()
+    actor_grads = [p.grad for p in actor.parameters() if p.grad is not None]
+    assert actor_grads
+    assert all(torch.isfinite(grad).all() for grad in actor_grads)
+    assert all(action.grad is not None and action.grad.abs().sum() > 0 for action in actions)
+
+
+def test_structured_world_model_applies_semi_implicit_state_drift():
+    layout = _layout()
+    wheel_mask = torch.ones(NUM_JOINTS)
+    wheel_mask[WHEELS] = 0.0
+    world_model = WorldModel(
+        58,
+        NUM_ACTIONS,
+        67,
+        hidden=(32, 32),
+        structured=True,
+        step_dt=0.02,
+        joint_pos_mask=wheel_mask,
+    )
+    world_model.eval()
+
+    state = torch.zeros(2, layout.state_dim)
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    state[:, layout.joint_vel] = 0.5
+    state[:, [layout.joint_vel.start + index for index in WHEELS]] = 5.0
+    state[:, layout.body_height] = 0.5
+    state[:, layout.lin_vel.start + 2] = 0.1
+    action = torch.zeros(2, NUM_ACTIONS)
+    context = torch.zeros(2, 67)
+
+    next_state = world_model(state, action, context, action)
+
+    expected_non_wheel = torch.full((2, NUM_JOINTS - len(WHEELS)), 0.5 * 0.02)
+    non_wheel = [index for index in range(NUM_JOINTS) if index not in WHEELS]
+    assert torch.allclose(next_state[:, layout.joint_pos][:, non_wheel], expected_non_wheel)
+    assert torch.allclose(
+        next_state[:, layout.joint_pos][:, WHEELS],
+        torch.zeros(2, len(WHEELS)),
+    )
+    assert torch.allclose(next_state[:, layout.body_height], torch.full((2, 1), 0.502))
+    assert torch.allclose(world_model._target_delta(state, next_state), torch.zeros_like(state))
+
+
 def test_critic_forward():
     critic = Critic(58 + 67 + NUM_ACTIONS, hidden=(32, 32))
     value = critic(torch.randn(4, 58 + 67 + NUM_ACTIONS))
     assert value.shape == (4,)
     value.mean().backward()
+
+
+def test_policy_ema_update_preserves_old_and_live_weights():
+    trainer = object.__new__(SupermimicTrainer)
+    trainer.cfg = SimpleNamespace(policy_ema=0.5)
+    trainer.actor = nn.Linear(2, 2, bias=True)
+    trainer.actor_ema = nn.Linear(2, 2, bias=True)
+    trainer.actor_ema.load_state_dict(trainer.actor.state_dict())
+    with torch.no_grad():
+        for parameter in trainer.actor.parameters():
+            parameter.add_(1.0)
+    old = {name: value.clone() for name, value in trainer.actor_ema.state_dict().items()}
+
+    trainer._update_actor_ema()
+
+    for name, value in trainer.actor_ema.state_dict().items():
+        assert torch.allclose(value, old[name] * 0.5 + (old[name] + 1.0) * 0.5)
+
+
+def test_policy_anchor_is_a_frozen_copy_of_the_initial_actor():
+    trainer = object.__new__(SupermimicTrainer)
+    trainer.cfg = SimpleNamespace(actor_anchor_weight=1.0)
+    trainer.actor = nn.Linear(2, 2, bias=True)
+    trainer.actor_anchor = None
+    initial = {name: value.clone() for name, value in trainer.actor.state_dict().items()}
+
+    trainer._init_actor_anchor()
+    with torch.no_grad():
+        trainer.actor.weight.add_(1.0)
+
+    for name, value in trainer.actor_anchor.state_dict().items():
+        assert torch.allclose(value, initial[name])
+    assert all(not parameter.requires_grad for parameter in trainer.actor_anchor.parameters())
+
+
+def test_actor_gets_gradient_through_frozen_critic_bootstrap():
+    layout, context_layout = _layout(), _context_layout()
+    actor = HistoryActor(
+        obs_dim=83,
+        action_dim=NUM_ACTIONS,
+        history_length=10,
+        history_step_dim=70,
+        hidden=(32, 32),
+    )
+    world_model = WorldModel(58, NUM_ACTIONS, 67, hidden=(32, 32))
+    critic = Critic(layout.state_dim + context_layout.context_dim + NUM_ACTIONS, hidden=(32, 32))
+    for parameter in list(world_model.parameters()) + list(critic.parameters()):
+        parameter.requires_grad_(False)
+
+    state = torch.zeros(4, layout.state_dim)
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    context = torch.zeros(4, context_layout.context_dim)
+    prev_action = torch.zeros(4, NUM_ACTIONS)
+    policy_obs = policy_obs_from_state(
+        state, context, prev_action, layout, context_layout, wheel_ids=WHEELS
+    )
+    action = actor(policy_obs, torch.zeros(4, 10, layout.history_step_dim).flatten(1))
+    action.retain_grad()
+    next_state = world_model(state, action, context, prev_action)
+    bootstrap = critic(torch.cat([next_state, context, action], dim=-1))
+
+    bootstrap.mean().backward()
+
+    assert action.grad is not None and action.grad.abs().sum() > 0
+    assert any(parameter.grad is not None and parameter.grad.abs().sum() > 0 for parameter in actor.parameters())
+    assert all(parameter.grad is None for parameter in world_model.parameters())
+    assert all(parameter.grad is None for parameter in critic.parameters())
 
 
 def _fill_buffer(buffer: ReplayBuffer, steps: int) -> None:
@@ -153,6 +516,54 @@ def test_replay_buffer_windows_and_starts():
     starts = buffer.sample_starts(batch_size=5, history_length=10)
     assert starts["hist_state"].shape == (5, 10, 58)
     assert starts["hist_prev_action"].shape == (5, 10, NUM_ACTIONS)
+
+
+def test_replay_buffer_prioritizes_low_return_start_states():
+    buffer = ReplayBuffer(
+        capacity=2,
+        num_envs=2,
+        device="cpu",
+        state_dim=58,
+        action_dim=NUM_ACTIONS,
+        context_dim=67,
+    )
+    zeros = torch.zeros(2, 58)
+    actions = torch.zeros(2, NUM_ACTIONS)
+    context = torch.zeros(2, 67)
+    done = torch.zeros(2, dtype=torch.bool)
+    ep_step = torch.zeros(2, dtype=torch.long)
+    buffer.add(
+        zeros,
+        zeros,
+        actions,
+        actions,
+        context,
+        torch.zeros(2),
+        done,
+        ep_step,
+        priority=torch.zeros(2),
+    )
+    target = torch.ones(2, 58) * 3.0
+    teacher_target = torch.ones(2, NUM_ACTIONS) * 0.25
+    buffer.add(
+        target,
+        target,
+        actions,
+        actions,
+        context,
+        torch.zeros(2),
+        done,
+        ep_step,
+        priority=torch.tensor([10.0, 0.0]),
+        teacher_action=teacher_target,
+        teacher_valid=torch.tensor([True, False]),
+    )
+
+    starts = buffer.sample_starts(batch_size=64, history_length=1, prioritized=True)
+
+    assert torch.allclose(starts["state"], target[:1].expand(64, -1))
+    assert torch.allclose(starts["teacher_action"], teacher_target[:1].expand(64, -1))
+    assert starts["teacher_valid"].all()
 
 
 def test_replay_buffer_masks_done_transition():
@@ -194,6 +605,21 @@ def test_reward_and_termination_are_finite():
     assert prob.shape == (4,)
     assert torch.isfinite(prob).all()
     assert ((prob >= 0.0) & (prob <= 1.0)).all()
+
+
+def test_termination_gradient_is_finite_at_upright():
+    layout = _layout()
+    state = torch.zeros(2, layout.state_dim)
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    state[:, layout.body_height] = 0.6
+    state.requires_grad_()
+
+    prob = termination_prob(state, layout)
+    prob.sum().backward()
+
+    assert (prob.detach() < 1e-2).all()
+    assert state.grad is not None
+    assert torch.isfinite(state.grad).all()
 
 
 def test_sanitize_state_removes_nan():

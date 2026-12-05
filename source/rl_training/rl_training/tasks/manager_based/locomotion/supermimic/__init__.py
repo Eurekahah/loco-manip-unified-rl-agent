@@ -23,3 +23,25 @@ gym.register(
     disable_env_checker=True,
     kwargs={"env_cfg_entry_point": f"{__name__}.config.as2w_piperx_env_cfg:AS2WPiperXSupermimicStairEnvCfg"},
 )
+
+gym.register(
+    id="Supermimic-AS2W-PiperX-H85D435-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.config.as2w_piperx_env_cfg:AS2WPiperXSupermimicH85D435EnvCfg"
+        )
+    },
+)
+
+gym.register(
+    id="Supermimic-AS2W-PiperX-H85D435-play-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.config.as2w_piperx_env_cfg:AS2WPiperXSupermimicH85D435EnvCfg_PLAY"
+        )
+    },
+)

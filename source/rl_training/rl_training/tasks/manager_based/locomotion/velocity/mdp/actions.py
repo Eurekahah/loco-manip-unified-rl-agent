@@ -144,6 +144,61 @@ class LowSpeedFilteredJointVelocityActionCfg(JointVelocityActionCfg):
     low_speed_filter: LowSpeedFilterCfg = field(default_factory=LowSpeedFilterCfg)
 
 
+class HoldJointPositionAction(ActionTerm):
+    """Zero-dimensional action term that continuously holds joints at defaults.
+
+    This is for isolating subsystems that are not controlled by the policy. The
+    target is written every control step, so the articulation's PD actuator
+    actively maintains the pose instead of relying on a stale target.
+    """
+
+    cfg: "HoldJointPositionActionCfg"
+
+    def __init__(self, cfg: "HoldJointPositionActionCfg", env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self._asset = env.scene[cfg.asset_name]
+        self._joint_ids, self._joint_names = self._asset.find_joints(
+            cfg.joint_names, preserve_order=True
+        )
+        self._default_joint_pos = self._asset.data.default_joint_pos[:, self._joint_ids].clone()
+        self._raw_actions = torch.zeros(self.num_envs, 0, device=self.device)
+        self._processed_actions = self._raw_actions
+
+    def process_actions(self, actions: torch.Tensor) -> None:
+        if actions.shape[-1] != 0:
+            raise ValueError(
+                f"[{type(self).__name__}] expected zero-dimensional actions, got {tuple(actions.shape)}"
+            )
+
+    def apply_actions(self) -> None:
+        self._asset.set_joint_position_target(self._default_joint_pos, self._joint_ids)
+
+    def reset(self, env_ids=None) -> None:
+        super().reset(env_ids)
+        self._asset.set_joint_position_target(self._default_joint_pos, self._joint_ids)
+
+    @property
+    def action_dim(self) -> int:
+        return 0
+
+    @property
+    def raw_actions(self) -> torch.Tensor:
+        return self._raw_actions
+
+    @property
+    def processed_actions(self) -> torch.Tensor:
+        return self._processed_actions
+
+
+@configclass
+class HoldJointPositionActionCfg(ActionTermCfg):
+    """Configuration for :class:`HoldJointPositionAction`."""
+
+    class_type: type = HoldJointPositionAction
+    asset_name: str = MISSING
+    joint_names: list[str] = MISSING
+
+
 class CommandDrivenIKAction(DifferentialInverseKinematicsAction):
     """
     从 CommandManager 直接读取 root 系下的目标 EE 位姿，

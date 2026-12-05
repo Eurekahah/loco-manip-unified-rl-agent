@@ -1,0 +1,13 @@
+experiment,checkpoint_or_run,actor_key,iterations,teacher_dagger_weight,action_noise,train_sim_reward_last100,vx_mae_5_commands,wz_mae_4_commands,done_across_9_commands,notes
+old_best,2026-12-04_waypoint10_bc1024_actorlr01_resume2000,actor_ema,2000,0,0.1,,0.105,0.236,0,baseline
+E1,2026-12-04_recipe_e1_longlr_actor05_noise05,actor,2410,0,0.05,0.01878,,,0,negative higher actor LR
+E2b,2026-12-04_recipe_e2b_structured1024_ema_actor01,actor_ema,1200,0,0.05,0.01771,,,0,negative policy on structured WM
+E3,2026-12-04_recipe_e3_bestactor_structuredwm_anchor_specialcmd,actor_ema,1200,0,0.05,0.02496,0.066,0.169,0,new best candidate
+E4,2026-12-04_recipe_e4_teacher_dagger10,actor,1800,10,0.05,0.03400,0.171,0.200,0,negative DAgger
+E4,2026-12-04_recipe_e4_teacher_dagger10,actor_ema,1800,10,0.05,0.03400,0.147,0.200,0,negative DAgger
+E5,2026-12-04_recipe_e5_no_dagger_control,actor,1800,0,0.05,0.02490,0.062,0.156,0,strong candidate
+E5,2026-12-04_recipe_e5_no_dagger_control,actor_ema,1800,0,0.05,0.02490,0.060,0.149,0,best
+E6,2026-12-04_recipe_e6_teacher_dagger2,actor_ema,1800,2,0.05,0.03340,0.101,0.154,0,negative intermediate DAgger
+E7,2026-12-04_recipe_e7_no_action_noise,actor_ema,1800,0,0.00,0.02530,0.062,0.159,0,neutral/slightly worse
+old_best,old_best_eval_seeds_42_43_44,actor,2000,0,0.1,,0.099,0.230,0,three-evaluation-seed mean
+E5,2026-12-04_recipe_e5_no_dagger_control,eval_seeds_42_43_44,1800,0,0.05,,0.062,0.151,0,three-evaluation-seed mean; best

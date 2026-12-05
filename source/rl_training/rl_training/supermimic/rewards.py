@@ -58,8 +58,15 @@ def termination_prob(
 ) -> torch.Tensor:
     """Soft termination probability for imagined rollouts."""
     s = layout.split(state)
-    gravity_z = (-s["gravity"][..., 2]).clamp(-1.0, 1.0)
-    tilt = torch.acos(gravity_z)
+    # atan2(||g_xy||, -g_z) is the tilt angle without the acos singularity at
+    # upright. The official implementation scores tilt from gravity-z directly
+    # and clamps acos inputs in its angle helpers; the wheel-legged
+    # reproduction thresholds the cosine directly.
+    gravity = s["gravity"]
+    tilt = torch.atan2(
+        torch.linalg.vector_norm(gravity[..., :2], dim=-1),
+        -gravity[..., 2],
+    )
     p_tilt = torch.sigmoid((tilt - tilt_limit) / softness)
     p_height = torch.sigmoid((min_height - s["body_height"].squeeze(-1)) / softness)
     return (p_tilt + p_height).clamp(0.0, 1.0)
@@ -78,6 +85,35 @@ def velocity_reward(
     wheel_ids: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Per-step reward with the same semantics as the Isaac Lab task."""
+    return sum(
+        velocity_reward_components(
+            state,
+            next_state,
+            action,
+            prev_action,
+            context,
+            layout,
+            context_layout,
+            weights,
+            step_dt,
+            wheel_ids,
+        ).values()
+    )
+
+
+def velocity_reward_components(
+    state: torch.Tensor,
+    next_state: torch.Tensor,
+    action: torch.Tensor,
+    prev_action: torch.Tensor,
+    context: torch.Tensor,
+    layout: StateLayout,
+    context_layout: ContextLayout,
+    weights: RewardWeights,
+    step_dt: float = 0.02,
+    wheel_ids: Sequence[int] | None = None,
+) -> dict[str, torch.Tensor]:
+    """Return weighted per-step reward terms for diagnostics and logging."""
     current = layout.split(state)
     nxt = layout.split(next_state)
     command = context[..., context_layout.command]
@@ -103,18 +139,22 @@ def velocity_reward(
     joint_acc = ((nxt["joint_vel"] - current["joint_vel"]) / step_dt).square().sum(dim=-1)
     joint_pos = nxt["joint_pos"].square().sum(dim=-1) * stand_lin
 
-    reward = (
-        weights.track_lin_vel * track_lin
-        + weights.track_ang_vel * track_ang
-        + weights.upward * upright
-        + weights.body_height * height
-        + weights.stand_still_vel * stand_vel
-        + weights.stand_still_wheel_vel * stand_wheel
-        + weights.joint_pos * joint_pos
-        + weights.action_rate * action_rate
-        + weights.joint_acc * joint_acc
-    )
-    return reward * step_dt
+    return {
+        "track_lin_vel_xy_exp": weights.track_lin_vel * track_lin * step_dt,
+        "track_ang_vel_z_exp": weights.track_ang_vel * track_ang * step_dt,
+        "upward": weights.upward * upright * step_dt,
+        "body_height_tracking": weights.body_height * height * step_dt,
+        "stand_still_vel": weights.stand_still_vel * stand_vel * step_dt,
+        "stand_still_wheel_vel": weights.stand_still_wheel_vel * stand_wheel * step_dt,
+        "joint_pos": weights.joint_pos * joint_pos * step_dt,
+        "action_rate_l2": weights.action_rate * action_rate * step_dt,
+        "joint_acc_l2": weights.joint_acc * joint_acc * step_dt,
+    }
 
 
-__all__ = ["RewardWeights", "termination_prob", "velocity_reward"]
+__all__ = [
+    "RewardWeights",
+    "termination_prob",
+    "velocity_reward",
+    "velocity_reward_components",
+]

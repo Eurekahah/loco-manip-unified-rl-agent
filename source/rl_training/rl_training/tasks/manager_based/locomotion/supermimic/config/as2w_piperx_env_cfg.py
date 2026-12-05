@@ -7,12 +7,20 @@ velocity commands without duplicating the robot, observation, or reward code.
 
 from isaaclab.utils import configclass
 
+import rl_training.tasks.manager_based.locomotion.velocity.mdp as mdp
 from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_piperx.low_level.env_cfg import (
     AS2WPiperXFlatEnvCfg,
     AS2WPiperXFlatEnvCfg_PLAY,
 )
 from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_piperx.low_level.stair_env_cfg import (
     AS2WPiperXStairEnvCfg,
+)
+from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_piperx.profile import (
+    AS2W_PIPERX_PROFILE,
+)
+from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_piperx_headmount_h85d435.low_level.attitude_env_cfg import (
+    AS2WPiperXH85D435AttitudeEnvCfg,
+    AS2WPiperXH85D435AttitudeEnvCfg_PLAY,
 )
 
 
@@ -25,6 +33,16 @@ class AS2WPiperXSupermimicEnvCfg(AS2WPiperXFlatEnvCfg):
         self.scene.num_envs = 4096
         self.episode_length_s = 20.0
         self.commands.base_velocity.resampling_time_range = (8.0, 12.0)
+        # The SuperMimic world model iterates a 16-D leg/wheel action while the
+        # policy has no direct arm action. Keep the arm at its default pose with
+        # active PD torque instead of letting command-driven IK inject an
+        # unobserved control channel into the learned dynamics.
+        self.actions.ee_ik = mdp.HoldJointPositionActionCfg(
+            asset_name="robot",
+            joint_names=list(AS2W_PIPERX_PROFILE.joint_groups.arm),
+        )
+        self.commands.ee_pose.resampling_time_range = (1.0e9, 1.0e9)
+        self.curriculum.ee_goal_stages = None
 
 
 @configclass
@@ -34,6 +52,12 @@ class AS2WPiperXSupermimicEnvCfg_PLAY(AS2WPiperXFlatEnvCfg_PLAY):
     def __post_init__(self):
         super().__post_init__()
         self.scene.num_envs = 4
+        self.actions.ee_ik = mdp.HoldJointPositionActionCfg(
+            asset_name="robot",
+            joint_names=list(AS2W_PIPERX_PROFILE.joint_groups.arm),
+        )
+        self.commands.ee_pose.resampling_time_range = (1.0e9, 1.0e9)
+        self.curriculum.ee_goal_stages = None
 
 
 @configclass
@@ -43,3 +67,34 @@ class AS2WPiperXSupermimicStairEnvCfg(AS2WPiperXStairEnvCfg):
     def __post_init__(self):
         super().__post_init__()
         self.scene.num_envs = 4096
+        self.actions.ee_ik = mdp.HoldJointPositionActionCfg(
+            asset_name="robot",
+            joint_names=list(AS2W_PIPERX_PROFILE.joint_groups.arm),
+        )
+        self.commands.ee_pose.resampling_time_range = (1.0e9, 1.0e9)
+        self.curriculum.ee_goal_stages = None
+
+
+@configclass
+class AS2WPiperXSupermimicH85D435EnvCfg(AS2WPiperXH85D435AttitudeEnvCfg):
+    """H85D435 attitude task adapted to SuperMimic training."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.num_envs = 4096
+        self.episode_length_s = 20.0
+        self.commands.base_velocity.resampling_time_range = (8.0, 12.0)
+        # Keep the arm at the same fixed IK target used by the PPO teacher.
+        self.commands.ee_pose.resampling_time_range = (1.0e9, 1.0e9)
+        self.curriculum.ee_goal_stages = None
+
+
+@configclass
+class AS2WPiperXSupermimicH85D435EnvCfg_PLAY(AS2WPiperXH85D435AttitudeEnvCfg_PLAY):
+    """Play variant for the H85D435 SuperMimic task."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.num_envs = 4
+        self.commands.ee_pose.resampling_time_range = (1.0e9, 1.0e9)
+        self.curriculum = None

@@ -31,11 +31,14 @@ class ReplayBuffer:
         self.state = torch.zeros(shape + (state_dim,), device=self.device)
         self.next_state = torch.zeros(shape + (state_dim,), device=self.device)
         self.action = torch.zeros(shape + (action_dim,), device=self.device)
+        self.teacher_action = torch.zeros(shape + (action_dim,), device=self.device)
+        self.teacher_valid = torch.zeros(shape, dtype=torch.bool, device=self.device)
         self.prev_action = torch.zeros(shape + (action_dim,), device=self.device)
         self.context = torch.zeros(shape + (context_dim,), device=self.device)
         self.reward = torch.zeros(shape, device=self.device)
         self.done = torch.zeros(shape, dtype=torch.bool, device=self.device)
         self.ep_step = torch.zeros(shape, dtype=torch.long, device=self.device)
+        self.priority = torch.ones(shape, device=self.device)
 
     def add(
         self,
@@ -47,15 +50,32 @@ class ReplayBuffer:
         reward: torch.Tensor,
         done: torch.Tensor,
         ep_step: torch.Tensor,
+        priority: torch.Tensor | None = None,
+        teacher_action: torch.Tensor | None = None,
+        teacher_valid: torch.Tensor | None = None,
     ) -> None:
         self.state[self.ptr] = state
         self.next_state[self.ptr] = next_state
         self.action[self.ptr] = action
+        if teacher_action is None:
+            self.teacher_action[self.ptr] = 0.0
+            self.teacher_valid[self.ptr] = False
+        else:
+            self.teacher_action[self.ptr] = teacher_action
+            self.teacher_valid[self.ptr] = (
+                torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
+                if teacher_valid is None
+                else teacher_valid
+            )
         self.prev_action[self.ptr] = prev_action
         self.context[self.ptr] = context
         self.reward[self.ptr] = reward
         self.done[self.ptr] = done
         self.ep_step[self.ptr] = ep_step
+        if priority is None:
+            self.priority[self.ptr] = 1.0
+        else:
+            self.priority[self.ptr] = priority.clamp_min(0.0)
         self.ptr = (self.ptr + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
 
@@ -87,12 +107,23 @@ class ReplayBuffer:
         out["mask"] = torch.cumprod(1.0 - done, dim=1)
         return out
 
-    def sample_starts(self, batch_size: int, history_length: int) -> dict[str, torch.Tensor]:
+    def sample_starts(
+        self,
+        batch_size: int,
+        history_length: int,
+        prioritized: bool = False,
+    ) -> dict[str, torch.Tensor]:
         """Sample imagination starts and their deployment-history windows."""
         if self.size < 1:
             raise RuntimeError("ReplayBuffer is empty")
-        age = torch.randint(0, self.size, (batch_size,), device=self.device)
-        env = torch.randint(0, self.num_envs, (batch_size,), device=self.device)
+        if prioritized:
+            weights = self.priority[: self.size].reshape(-1)
+            flat = torch.multinomial(weights, batch_size, replacement=True)
+            age = torch.div(flat, self.num_envs, rounding_mode="floor")
+            env = flat % self.num_envs
+        else:
+            age = torch.randint(0, self.size, (batch_size,), device=self.device)
+            env = torch.randint(0, self.num_envs, (batch_size,), device=self.device)
         row = self._rows(age)
         ep_step = self.ep_step[row, env].long()
 
@@ -106,6 +137,8 @@ class ReplayBuffer:
             "state": self.state[row, env],
             "prev_action": self.prev_action[row, env],
             "context": self.context[row, env],
+            "teacher_action": self.teacher_action[row, env],
+            "teacher_valid": self.teacher_valid[row, env],
             "ep_step": ep_step,
             "hist_state": self.state[hist_rows, hist_envs],
             "hist_prev_action": self.prev_action[hist_rows, hist_envs],

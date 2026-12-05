@@ -14,31 +14,243 @@ parser = argparse.ArgumentParser(description="SuperMimic-style training for AS2W
 parser.add_argument("--task", type=str, default="Supermimic-AS2W-PiperX-v0")
 parser.add_argument("--num_envs", type=int, default=None)
 parser.add_argument("--iterations", type=int, default=20000)
+parser.add_argument("--zero_cmd_ratio", type=float, default=0.0)
+parser.add_argument("--lin_x_cmd_ratio", type=float, default=0.0)
+parser.add_argument("--lin_y_cmd_ratio", type=float, default=0.0)
+parser.add_argument("--ang_z_cmd_ratio", type=float, default=0.0)
 parser.add_argument("--buffer_steps", type=int, default=1000)
 parser.add_argument("--utd", type=float, default=0.5)
-parser.add_argument("--horizon", type=int, default=16)
+parser.add_argument("--horizon", type=int, default=32)
 parser.add_argument("--history_length", type=int, default=10)
+parser.add_argument("--goal_length", type=int, default=10)
+parser.add_argument(
+    "--goal_mode",
+    choices=("waypoint", "velocity"),
+    default="waypoint",
+    help=(
+        "Future goal representation. 'waypoint' integrates a local trajectory; "
+        "'velocity' keeps the legacy 6-D velocity ramp."
+    ),
+)
+parser.add_argument(
+    "--goal_stride",
+    type=int,
+    default=5,
+    help="Control steps between future waypoint frames.",
+)
+parser.add_argument(
+    "--goal_ramp_steps",
+    type=int,
+    default=8,
+    help="Future velocity goals ramp from measured velocity to command over this many steps.",
+)
+parser.add_argument(
+    "--teacher_checkpoint",
+    type=str,
+    default=None,
+    help="RSL-RL ActorCriticHistory checkpoint used to mix teacher trajectories into replay.",
+)
+parser.add_argument(
+    "--teacher_mix",
+    type=float,
+    default=0.3,
+    help="Fraction of environments collecting teacher actions during teacher mix.",
+)
+parser.add_argument(
+    "--teacher_mix_iters",
+    type=int,
+    default=800,
+    help="Number of initial iterations that mix teacher actions into collection.",
+)
+parser.add_argument(
+    "--teacher_dagger_weight",
+    type=float,
+    default=0.0,
+    help="MSE weight on teacher actions recorded at policy-visited replay states.",
+)
+parser.add_argument(
+    "--bc_steps",
+    type=int,
+    default=0,
+    help=(
+        "Optional teacher behavior-cloning warm start. Each step trains on all "
+        "vectorized envs and executes the teacher action."
+    ),
+)
+parser.add_argument(
+    "--bc_lr",
+    type=float,
+    default=3e-4,
+    help="Learning rate for the optional teacher behavior-cloning warm start.",
+)
+parser.add_argument(
+    "--actor_init",
+    type=str,
+    default=None,
+    help="Optional actor state dict or checkpoint used before SuperMimic training.",
+)
+parser.add_argument("--world_model_init", type=str, default=None)
+parser.add_argument("--critic_init", type=str, default=None)
 parser.add_argument("--wm_window", type=int, default=8)
-parser.add_argument("--wm_batches", type=int, default=5)
+parser.add_argument("--wm_batches", type=int, default=10)
 parser.add_argument("--wm_batch", type=int, default=2048)
-parser.add_argument("--pi_batch", type=int, default=2048)
+parser.add_argument(
+    "--wm_hidden",
+    type=str,
+    default="512,512,512",
+    help="Comma-separated world-model hidden widths.",
+)
+parser.add_argument(
+    "--wm_activation",
+    choices=("silu", "gelu"),
+    default="silu",
+)
+parser.add_argument(
+    "--wm_structured",
+    action="store_true",
+    help="Predict velocity increments and corrections on top of semi-implicit state drift.",
+)
+parser.add_argument(
+    "--wm_lr_scale",
+    type=float,
+    default=1.0,
+    help="World-model learning-rate multiplier relative to --lr.",
+)
+parser.add_argument("--pi_batch", type=int, default=4096)
 parser.add_argument("--lr", type=float, default=2e-4)
+parser.add_argument(
+    "--actor_lr_scale",
+    type=float,
+    default=1.0,
+    help="Actor learning-rate multiplier relative to --lr.",
+)
+parser.add_argument(
+    "--policy_ema",
+    type=float,
+    default=0.0,
+    help="EMA decay for a separately saved deployment actor; 0 disables it.",
+)
+parser.add_argument(
+    "--actor_anchor_weight",
+    type=float,
+    default=0.0,
+    help="Behavior anchor MSE weight toward the actor loaded at run start.",
+)
+parser.add_argument(
+    "--policy_update_interval",
+    type=int,
+    default=1,
+    help=(
+        "Fixed actor/critic update interval. Overrides "
+        "--policy_update_schedule when set."
+    ),
+)
+parser.add_argument(
+    "--policy_update_schedule",
+    type=str,
+    default="0:1",
+    help="Actor update schedule as start:interval pairs, e.g. 0:10,300:5,800:2.",
+)
+parser.add_argument(
+    "--start_sampling",
+    choices=("uniform", "low_return"),
+    default="uniform",
+    help="Replay-state distribution for imagined-policy starts.",
+)
+parser.add_argument("--start_priority_scale", type=float, default=4.0)
+parser.add_argument("--start_failure_priority", type=float, default=8.0)
 parser.add_argument("--gamma", type=float, default=0.99)
 parser.add_argument("--lam", type=float, default=0.95)
-parser.add_argument("--action_noise", type=float, default=0.1)
+parser.add_argument(
+    "--policy_return_scale",
+    type=float,
+    default=1.0,
+    help="Multiplier on imagined policy return; changes gradient scale, not the optimum.",
+)
+parser.add_argument(
+    "--action_noise",
+    type=float,
+    default=0.1,
+    help="Noise sent to simulation only; policy history stores the clean action.",
+)
+parser.add_argument(
+    "--wheel_action_noise",
+    type=float,
+    default=None,
+    help=(
+        "Optional wheel-action noise override sent to simulation only. "
+        "Policy observations and history still store the clean action."
+    ),
+)
+parser.add_argument(
+    "--hold_legs",
+    action="store_true",
+    help="Diagnostics only: hold the 12 leg actions at zero and train only wheel actions.",
+)
+parser.add_argument(
+    "--action_limit",
+    type=float,
+    default=3.0,
+    help="Symmetric clamp for raw actor actions in simulation, imagination, and export.",
+)
 parser.add_argument("--critic_epochs", type=int, default=5)
 parser.add_argument("--critic_minibatches", type=int, default=4)
 parser.add_argument("--warmup_steps", type=int, default=64)
-parser.add_argument("--wm_only_iters", type=int, default=500)
+parser.add_argument(
+    "--wm_only_iters",
+    type=int,
+    default=0,
+    help=(
+        "Optional diagnostics-only world-model warmup. The official SuperMimic "
+        "runner updates the world model and policy together once the replay "
+        "buffer has enough transitions; keep this at 0 for reproduction."
+    ),
+)
 parser.add_argument("--log_every", type=int, default=20)
 parser.add_argument("--save_interval", type=int, default=500)
 parser.add_argument("--grad_clip", type=float, default=1.0)
+parser.add_argument(
+    "--actor_grad_clip_value",
+    type=float,
+    default=0.1,
+    help="Per-element actor gradient clip after global norm clipping (official default: 0.1).",
+)
 parser.add_argument("--seed", type=int, default=0)
+parser.add_argument(
+    "--lr_schedule_iterations",
+    type=int,
+    default=None,
+    help=(
+        "Cosine-schedule horizon. New runs default to --iterations; resumed runs "
+        "default to the horizon stored in the checkpoint."
+    ),
+)
 parser.add_argument("--log_dir", type=str, default=None)
 parser.add_argument("--resume", type=str, default=None)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 sys.argv = [sys.argv[0]] + hydra_args
+
+
+def _parse_update_schedule(spec: str) -> tuple[tuple[int, int], ...]:
+    stages: list[tuple[int, int]] = []
+    for chunk in spec.split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        start, interval = chunk.split(":", maxsplit=1)
+        stages.append((int(start), max(int(interval), 1)))
+    if not stages:
+        raise ValueError("policy_update_schedule must contain at least one stage")
+    return tuple(sorted(stages))
+
+
+def _parse_hidden(spec: str) -> tuple[int, ...]:
+    widths = tuple(int(value) for value in spec.split(",") if value.strip())
+    if not widths or any(width <= 0 for width in widths):
+        raise ValueError("--wm_hidden must contain positive comma-separated widths")
+    return widths
+
 
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
@@ -62,6 +274,11 @@ def main(env_cfg, _agent_cfg=None) -> None:
     env_cfg.scene.num_envs = args_cli.num_envs or env_cfg.scene.num_envs
     env_cfg.sim.device = args_cli.device or env_cfg.sim.device
     env_cfg.seed = args_cli.seed
+    command_cfg = env_cfg.commands.base_velocity
+    command_cfg.rel_zero_cmd_envs = args_cli.zero_cmd_ratio
+    command_cfg.rel_only_lin_x_envs = args_cli.lin_x_cmd_ratio
+    command_cfg.rel_only_lin_y_envs = args_cli.lin_y_cmd_ratio
+    command_cfg.rel_only_ang_z_envs = args_cli.ang_z_cmd_ratio
 
     env = gym.make(args_cli.task, cfg=env_cfg)
     reset_result = env.reset()
@@ -95,14 +312,43 @@ def main(env_cfg, _agent_cfg=None) -> None:
         utd=args_cli.utd,
         horizon=args_cli.horizon,
         history_length=args_cli.history_length,
+        goal_length=args_cli.goal_length,
+        goal_mode=args_cli.goal_mode,
+        goal_stride=args_cli.goal_stride,
+        goal_ramp_steps=args_cli.goal_ramp_steps,
+        teacher_checkpoint=args_cli.teacher_checkpoint,
+        teacher_mix=args_cli.teacher_mix,
+        teacher_mix_iters=args_cli.teacher_mix_iters,
+        teacher_dagger_weight=args_cli.teacher_dagger_weight,
+        bc_steps=args_cli.bc_steps,
+        bc_lr=args_cli.bc_lr,
+        actor_init=args_cli.actor_init,
+        world_model_init=args_cli.world_model_init,
+        critic_init=args_cli.critic_init,
         wm_window=args_cli.wm_window,
         wm_batches=args_cli.wm_batches,
         wm_batch=args_cli.wm_batch,
+        wm_hidden=_parse_hidden(args_cli.wm_hidden),
+        wm_activation=args_cli.wm_activation,
+        wm_structured=args_cli.wm_structured,
+        wm_lr_scale=args_cli.wm_lr_scale,
         pi_batch=args_cli.pi_batch,
         lr=args_cli.lr,
+        actor_lr_scale=args_cli.actor_lr_scale,
+        policy_ema=args_cli.policy_ema,
+        actor_anchor_weight=args_cli.actor_anchor_weight,
+        policy_update_interval=args_cli.policy_update_interval,
+        policy_update_schedule=_parse_update_schedule(args_cli.policy_update_schedule),
+        start_sampling=args_cli.start_sampling,
+        start_priority_scale=args_cli.start_priority_scale,
+        start_failure_priority=args_cli.start_failure_priority,
         gamma=args_cli.gamma,
         lam=args_cli.lam,
+        policy_return_scale=args_cli.policy_return_scale,
         action_noise=args_cli.action_noise,
+        wheel_action_noise=args_cli.wheel_action_noise,
+        hold_legs=args_cli.hold_legs,
+        action_limit=args_cli.action_limit,
         critic_epochs=args_cli.critic_epochs,
         critic_minibatches=args_cli.critic_minibatches,
         warmup_steps=args_cli.warmup_steps,
@@ -110,7 +356,9 @@ def main(env_cfg, _agent_cfg=None) -> None:
         log_every=args_cli.log_every,
         save_interval=args_cli.save_interval,
         grad_clip=args_cli.grad_clip,
+        actor_grad_clip_value=args_cli.actor_grad_clip_value,
         seed=args_cli.seed,
+        lr_schedule_iterations=args_cli.lr_schedule_iterations,
         device=str(env_cfg.sim.device),
         log_dir=log_dir,
         resume=args_cli.resume,

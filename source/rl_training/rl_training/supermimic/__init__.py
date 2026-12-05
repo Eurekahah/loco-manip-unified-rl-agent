@@ -9,7 +9,7 @@ The package is intentionally split into three layers:
 """
 
 from .buffer import ReplayBuffer
-from .models import Critic, HistoryActor, RunningNorm, WorldModel
+from .models import Critic, HistoryActor, RunningNorm, WorldModel, normed_mlp
 from .rewards import RewardWeights, termination_prob, velocity_reward
 from .state import ContextLayout, StateLayout
 
@@ -22,6 +22,7 @@ __all__ = [
     "RunningNorm",
     "StateLayout",
     "WorldModel",
+    "normed_mlp",
     "termination_prob",
     "velocity_reward",
 ]
