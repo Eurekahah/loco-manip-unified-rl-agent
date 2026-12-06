@@ -8,7 +8,7 @@
 
 ## 0. 可复现 Recipe（2026-12-07 reset 修正后已验证）
 
-这是下一 session 应使用的训练 recipe。关键修正是楼梯 reset 必须从中心平台出生：
+本次已按此 recipe 完成从零训练和固定地形验收。关键修正是楼梯 reset 必须从中心平台出生：
 
 ```text
 x = (0.0, 0.0)
@@ -19,9 +19,10 @@ y = (0.0, 0.0)
 平台边缘甚至平台外。修正后零动作静置时四轮轮心都在平台上方约 `0.077 m`，
 接触力正常。
 
-### 已验证产物
+### 已验证产物与结论
 
-本次从 reset 修正后重新训练，不使用旧楼梯 checkpoint 作为最终交付：
+本次从 reset 修正后重新训练，不使用旧楼梯 checkpoint 作为最终交付。队列正常完成，
+Easy 和 Main 均 `ok`：
 
 ```text
 Easy run:
@@ -38,6 +39,32 @@ Main run:
   .../exported_deploy/policy_layout.json
 ```
 
+实际时间：
+
+```text
+queue start       = 2026-12-06 22:53:03
+Easy 800 done     = 2026-12-07 00:36:36，01:43:32，平均 7.55 s/iter
+Main 1200 done    = 2026-12-07 03:28:34，02:51:58，平均 8.45 s/iter
+queue total       = 04:35:31
+前 20 iter 平均    = 7.752 s/iter
+首次预计完成       = 03:13 左右
+实际完成偏差       = 约晚 15 分钟
+```
+
+Easy 最终训练指标：
+
+```text
+mean reward = 28.65
+mean episode length = 998.99
+mean terrain level = 5.97
+rolling_fall_rate = 0.46%
+level_flat = 6.01
+level_pyramid_stairs (down) = 6.19
+level_pyramid_stairs_inv (up) = 5.89
+bad_orientation_2 = 0.13%
+foot_penetration = 0
+```
+
 Main 最终训练指标：
 
 ```text
@@ -48,27 +75,82 @@ rolling_fall_rate = 1.79%
 level_flat = 6.13
 level_pyramid_stairs (down) = 6.16
 level_pyramid_stairs_inv (up) = 5.91
+bad_orientation_2 = 1.99%
+foot_penetration = 0
 ```
 
-固定地形评测使用 `vx=0.3 m/s`、32 envs、600 steps、seed 42、`--no_push`：
-
-| 地形 | 终止 episode | 平均位移 | root z 增益 | 最小轮接触 Fz | 穿地 env 比例 |
-|---|---:|---:|---:|---:|---:|
-| up-mid | 0 | 3.33 m | +0.54 m | -11.4 N | 0 |
-| up-hard | 0 | 2.87 m | +0.72 m | -89.2 N | 0 |
-| down-mid | 0 | 3.52 m | -0.53 m | ~0 N | 0 |
-| down-hard | 11 | 2.73 m | -0.62 m | ~0 N | 0 |
-
-`model_1199` 在 up-mid 和 up-hard 都没有在 600 步内摔倒，且四个轮心都没有
-出现穿地。down-hard 仍有 11 个姿态终止，说明当前 recipe 的主要成果是上楼；
-下楼最高档仍应继续优化。
-
-平地回归 `History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Attitude-play-v0`：
+固定地形评测使用 `eval_fixed_command.py --stair_metrics`、`vx=0.3 m/s`、
+32 envs、600 steps、seed 42、`--no_push`。原始 JSON 与日志位于：
 
 ```text
-0,0,0       : 0 终止，位移 0.211 m
-0.3,0,0     : 0 终止，位移 1.889 m
+logs/eval/h85d435_resetfix_20261207/
 ```
+
+摔倒列同时给出 `摔倒 env/32` 和 `摔倒终止 episode/全部终止 episode`。前者表示
+600 步内有多少环境摔倒，后者表示已经结束的 episode 中有多少由摔倒造成。
+
+| 地形 | checkpoint | 摔倒 env/32 | 摔倒终止 episode | 位移 | root z 增益 | 前轮接触 | 后轮接触 | 最小 Fz | 穿地 env | `error_vel_xy` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| up-mid | model_799 | 0/32 (0.0%) | 0/0 (-) | 2.078 | +0.327 | 0.498 | 0.644 | -76.1 N | 0.000 | 0.1271 |
+| up-mid | model_900 | 0/32 (0.0%) | 0/0 (-) | 2.985 | +0.499 | 0.529 | 0.711 | -28.3 N | 0.000 | 0.1122 |
+| up-mid | model_1000 | 0/32 (0.0%) | 0/0 (-) | 3.355 | +0.548 | 0.554 | 0.703 | -22.4 N | 0.000 | 0.1106 |
+| up-mid | model_1100 | 0/32 (0.0%) | 0/0 (-) | 3.306 | +0.551 | 0.548 | 0.702 | -35.8 N | 0.000 | 0.1200 |
+| up-mid | model_1199 | 0/32 (0.0%) | 0/0 (-) | 3.333 | +0.543 | 0.541 | 0.718 | -11.4 N | 0.000 | 0.1099 |
+| up-hard | model_799 | 17/32 (53.1%) | 17/17 (100%) | 1.055 | +0.190 | 0.427 | 0.573 | -159.6 N | 0.000 | 0.2384 |
+| up-hard | model_900 | 1/32 (3.1%) | 1/1 (100%) | 2.242 | +0.583 | 0.478 | 0.644 | -77.5 N | 0.000 | 0.1721 |
+| up-hard | model_1000 | 0/32 (0.0%) | 0/0 (-) | 2.657 | +0.698 | 0.520 | 0.690 | -48.4 N | 0.000 | 0.1672 |
+| up-hard | model_1100 | 2/32 (6.2%) | 2/2 (100%) | 2.815 | +0.712 | 0.515 | 0.660 | -84.3 N | 0.000 | 0.1695 |
+| up-hard | model_1199 | 0/32 (0.0%) | 0/0 (-) | 2.866 | +0.724 | 0.502 | 0.673 | -89.2 N | 0.000 | 0.1642 |
+| down-mid | model_799 | 0/32 (0.0%) | 0/0 (-) | 3.317 | -0.521 | 0.761 | 0.720 | ~0 N | 0.000 | 0.1067 |
+| down-mid | model_900 | 0/32 (0.0%) | 0/0 (-) | 3.732 | -0.523 | 0.678 | 0.702 | ~0 N | 0.000 | 0.0926 |
+| down-mid | model_1000 | 0/32 (0.0%) | 0/0 (-) | 3.880 | -0.531 | 0.666 | 0.688 | ~0 N | 0.000 | 0.0947 |
+| down-mid | model_1100 | 0/32 (0.0%) | 0/0 (-) | 3.685 | -0.531 | 0.693 | 0.703 | ~0 N | 0.000 | 0.0865 |
+| down-mid | model_1199 | 0/32 (0.0%) | 0/0 (-) | 3.523 | -0.531 | 0.697 | 0.713 | ~0 N | 0.000 | 0.0872 |
+| down-hard | model_799 | 20/32 (62.5%) | 20/20 (100%) | 2.149 | -0.440 | 0.771 | 0.607 | ~0 N | 0.000 | 0.1745 |
+| down-hard | model_900 | 9/32 (28.1%) | 9/9 (100%) | 3.225 | -0.693 | 0.695 | 0.634 | -13.3 N | 0.000 | 0.1317 |
+| down-hard | model_1000 | 14/32 (43.8%) | 14/14 (100%) | 3.161 | -0.643 | 0.669 | 0.610 | -1.9 N | 0.000 | 0.1341 |
+| down-hard | model_1100 | 9/32 (28.1%) | 9/9 (100%) | 3.000 | -0.670 | 0.717 | 0.622 | -7.1 N | 0.000 | 0.1395 |
+| down-hard | model_1199 | 11/32 (34.4%) | 11/11 (100%) | 2.735 | -0.617 | 0.714 | 0.638 | ~0 N | 0.000 | 0.1418 |
+
+选择 `model_1199` 的原因：
+
+- up-hard 净升高 `0.724 m`，位移 `2.866 m`，600 步内 `0/32` 摔倒；
+- `model_1100` 高度接近但已有 `2/32` 摔倒，`model_1000` 高度和位移略低；
+- down-mid 仍为 `0/32` 摔倒，四轮接触正常；
+- down-hard 为 `11/32` 环境摔倒，优于 `model_1000` 的 `14/32` 和
+  `model_799` 的 `20/32`，与 `model_900/1100` 的 `9/32` 接近；
+- up-hard 是最终目标的主验收项，因此没有默认选择最后模型，而是按固定地形结果选择。
+
+平地回归使用正确的 H85D435 平地任务
+`History-Adaptation-AS2W-PiperX-HeadMount-H85D435-play-v0`：
+
+```text
+vx=0.3 m/s, 32 envs, 600 steps, seed 42, --no_push
+终止 / 摔倒         = 0 / 0
+位移               = 1.707 m
+root z 增益        = -0.013 m
+前轮 / 后轮接触     = 0.753 / 0.831
+穿地 env 比例       = 0
+error_vel_xy       = 0.2023
+```
+
+单环境 `probe_h85_stair_spawn.py` 验证：
+
+```text
+zero actions, up-mid, 100 steps:
+  root_xy_rel_origin = (0.000, 0.001) m
+  FL/FR/RL/RR 轮心    = 0.0773 / 0.0772 / 0.0775 / 0.0778 m
+  四轮接触力          = 83.49 / 84.90 / 67.55 / 64.67 N
+
+model_1199 policy, up-hard, 600 steps:
+  root_rel_origin    = 0.4500 -> 0.9164 m
+  net root z gain    = +0.466 m
+  final wheel contact = FL 0 N / FR 109.37 N / RL 170.62 N / RR 21.83 N
+  无 foot_penetration 终止
+```
+
+最终结论：修正 reset 后，`model_1199` 能真正盲爬 0.04-0.12 m 楼梯；
+up-hard 32 环境 600 步无摔倒，且不是靠前轮单独支撑。下楼中档可用，最高档仍不稳。
 
 导出校验：
 
@@ -77,7 +159,9 @@ policy_obs = 83
 history = 10 x 70
 action = 16
 TorchScript vs eager max error = 0
-ONNX vs TorchScript max error = 1.431e-06
+TorchScript vs rsl_rl act_inference max error = 0
+ONNX vs TorchScript max abs error = 1.431e-06
+ONNX max relative error = 4.116e-07
 dynamic batch 1 and 5 checked
 ```
 
@@ -128,8 +212,9 @@ C:\Users\autolab\miniconda3\envs\env_isaac_lab\python.exe `
   --num-envs 4096 --seed 42 --milestone 500
 ```
 
-Up-focus 任务已注册，但队列不自动启动它。只有 Main 后上楼子地形等级明显落后时，
-才从人工选出的最佳 Main checkpoint 启动 Up-focus，避免默认使用最后一个 checkpoint。
+Up-focus 任务已注册，但本轮没有启动。Main 最终 up level 已达 `5.91`，固定
+up-hard 评测为 `0/32` 摔倒、净升高 `0.724 m`，因此没有必要再用 Up-focus
+覆盖已完成的 Main 结果。
 
 ### 评测
 
@@ -150,19 +235,19 @@ History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-play-down-hard-v0
 - 固定地形摔倒率；
 - 是否只靠前轮支撑或后腿拖地。
 
-### 训练时间估算（实测）
+### 训练耗时（实际）
 
 本机 `4096 envs` 的 reset 修正后实测：
 
 ```text
-Easy 800 约 1h43m
-Main 1200 约 2h52m
-合计约 4h35m
-Up-focus 800 再加约 1h40m
+Easy 800  = 01:43:32，平均 7.55 s/iter
+Main 1200 = 02:51:58，平均 8.45 s/iter
+合计      = 04:35:31
 ```
 
-实际启动后应以日志前 20 iteration 的平均 `Iteration time` 重新估算，并设置
-训练完成前约 10 分钟的唤醒触发器。
+启动后按前 20 iteration 实际平均 `7.752 s/iter` 预计约 `03:13` 完成；
+实际在 `03:28:34` 完成，比首次估算晚约 15 分钟，仍在 4h20m-4h40m 的
+预期区间内。
 
 > 第 7-9 节保留的是 reset 修正前/中间实验，只用于问题分析，不能作为
 > 最终上楼验收。最终结果以本节和第 0 节为准。
@@ -544,56 +629,36 @@ y = (0.0, 0.0)
 
 - 当前仍是盲策略，不观测前方台阶；
 - 没有地形相对姿态 height scanner，正常爬楼俯仰由策略自行学习；
+- up-mid 和 up-hard 已能稳定通过，但 down-hard 仍有 `11/32` 环境摔倒，
+  所有结束的 down-hard episode 都是摔倒终止；
+- `model_1199` 的 down-mid 位移为 `3.523 m`，低于 `model_1000` 的
+  `3.880 m`，这是为了上楼能力做出的 checkpoint 取舍；
+- up-hard 的最小轮接触 Fz 为 `-89.2 N`，高于 `-1000 N` 的
+  `foot_penetration` 终止阈值；32 环境评测和单环境探针均未出现穿地终止；
+- 平地只按 `vx=0.3 m/s` 做了回归，未做完整平地命令扫频；
 - H85D435 USD 在加载时会报告 `arm_link6` 视觉引用警告，但物理场景和
   策略可正常运行；
 - 仿真结果不能替代实机楼梯验收。
 
-## 10. 下一 session 交接 Prompt
+## 10. 后续优化交接 Prompt
 
-下面这段可以直接复制给下一个 session。它要求新 session 在本地重新训练、
-估算完成时间，并自行设置一次性唤醒触发器。
+本轮的从零训练和上楼验收已经完成。下面这段用于下一 session 继续优化下楼，
+不要重新从头训练或覆盖 `model_1199`：
 
 ```text
-请在本地仓库 D:\nvidia-isaac-sim\loco-manip-unified-rl-agent 继续
-AS2W-PiperX H85D435 盲爬楼梯任务。当前分支是
-codex/blind-wheeled-stair-research，已验证 recipe 和 reset 修正见
-docs/as2w_piperx_h85d435_stair_training_zh.md（已验证基线 324a9af；
-若当前 HEAD 有后续文档提交，以本文件为准）。
+请继续 D:\nvidia-isaac-sim\loco-manip-unified-rl-agent 的 AS2W-PiperX
+H85D435 盲楼梯任务。当前最佳模型是
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_stairs/
+2026-12-07_00-37-08_local_h85d435_stairs_main_1200/model_1199.pt。
 
-不要复用旧的楼梯 checkpoint 作为最终结果。请从新的 Easy warm-up 开始，
-使用完整资产 AS2W_PiperX_HeadMount_H85D435，保持固定机械臂姿态并关闭
-机械臂跟踪奖励。楼梯 reset 必须固定从中心平台出生：
-x=(0.0,0.0), y=(0.0,0.0)。不要修改 H85D435 的碰撞体资产，也不要把
-轮子穿地归因于奖励；上一轮根因是楼梯 reset 继承了大范围平面 reset。
+保持楼梯 reset 固定为 x=(0.0,0.0), y=(0.0,0.0)，不要修改 H85D435
+碰撞体资产。当前 up-mid/up-hard 已经通过，主要缺口是 down-hard：
+model_1199 在 32 环境 600 步固定评测中有 11/32 环境摔倒。
 
-本机训练命令：
-C:\Users\autolab\miniconda3\envs\env_isaac_lab\python.exe `
-  scripts\tools\run_local_training_queue.py `
-  --tasks h85d435_stairs_easy,h85d435_stairs `
-  --num-envs 4096 --seed 42 --milestone 500
-
-Easy 800 iteration 完成后，Main 从 Easy 的最佳 model_799.pt 续训 1200
-iteration。按本机实测 Easy 约 1h43m、Main 约 2h52m，总计约 4h35m。
-启动后读取日志前 20 iteration 的实际平均 iteration time 重新估算完成时刻；
-设置一个一次性 heartbeat/automation，在预计完成前约 10 分钟唤醒自己检查
-训练。如果训练仍未结束，更新唤醒时间并继续等待，不要在已有 Isaac 训练时
-启动第二个实例。
-
-训练完成后必须做固定地形验收：up-mid、up-hard、down-mid、down-hard，
-以及平地 attitude task。楼梯评测使用 eval_fixed_command.py 的
---stair_metrics，至少 32 envs、600 steps、seed 42、vx=0.3、--no_push；
-同时测试 vx=0 站定和 vx=0.3 平地前进。重点看：
-- 是否出现 bad_orientation_2 / root_height_below_minimum / foot_penetration；
-- 四轮接触比例和最小接触力，确认不是靠前轮支撑或后轮拖地；
-- up-mid/up-hard 的净高度增益和实际位移；
-- penetration_env_fraction 是否为 0；
-- 是否牺牲了零速度站定和平地前进能力。
-
-从 Easy/Main 的候选 checkpoint 中按上楼成功、零/低摔倒、净高度和接触质量
-选择最佳模型。用 export_deploy_policy.py 导出 policy.pt、policy.onnx、
-policy_layout.json，并检查 policy_obs=83、history=10x70、action=16、
-TorchScript/ONNX 一致性。把真实 run 路径、实测耗时、所有评测表、最佳
-checkpoint、导出路径和已知限制更新到上述 recipe 文档，运行相关 pytest
-和 py_compile，只提交本次相关文件，不要回退工作区里无关的旧改动。
-如果训练失败、卡死或评测失败，先查日志和进程并修复；不要只汇报状态。
+下一轮应优先从 model_1199 做下楼专项续训或调整课程/奖励，并继续使用
+eval_fixed_command.py --stair_metrics、32 envs、600 steps、seed 42、
+vx=0.3、--no_push 对比 up-mid、up-hard、down-mid、down-hard 和平地
+H85D435-play-v0。不得只看训练奖励；必须保留 root z、四轮接触、最小 Fz
+和 penetration_env_fraction。按固定评测选最佳 checkpoint，再导出
+policy.pt、policy.onnx、policy_layout.json，并更新本文档。
 ```
