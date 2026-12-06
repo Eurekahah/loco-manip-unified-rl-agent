@@ -12,7 +12,7 @@ docs/supermimic_scratch_s2_3d_2026-12-06_zh.md
 ## 分支与基线
 
 - 当前分支：`codex/as2w-piperx-supermimic-scratch`
-- 代码基线：`95f6245`
+- 代码基线：`a1a0f6e`（功能基线 `95f6245`）
 - 不修改 E3/E5 warm-start 路线，不加载 PPO/BC/teacher；
 - 不自动 push、merge 或修改 `main`；
 - 新实验使用独立 task、log 和 checkpoint。
