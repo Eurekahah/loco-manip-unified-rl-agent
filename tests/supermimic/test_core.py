@@ -16,7 +16,12 @@ sys.path.insert(0, str(ROOT / "source" / "rl_training" / "rl_training"))
 from supermimic.buffer import ReplayBuffer  # noqa: E402
 from supermimic.models import Critic, HistoryActor, WorldModel  # noqa: E402
 from supermimic.rewards import RewardWeights, termination_prob, velocity_reward  # noqa: E402
-from supermimic.trainer import SupermimicTrainer  # noqa: E402
+from supermimic.trainer import (  # noqa: E402
+    SupermimicTrainer,
+    TrainConfig,
+    initialization_manifest,
+    scratch_contract_errors,
+)
 from supermimic.state import (  # noqa: E402
     ContextLayout,
     StateLayout,
@@ -52,6 +57,134 @@ def test_layout_dimensions():
     assert layout.history_step_dim == 70
     assert layout.policy_obs_dim == 83
     assert context.context_dim == 67
+
+
+def test_compact_motion_layout_dimensions_and_selected_leg_inputs():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        observation_mode="compact_motion",
+    )
+    context_layout = _context_layout()
+    leg_ids = list(range(12))
+    state = torch.zeros(2, layout.state_dim)
+    state[:, layout.joint_pos] = torch.arange(NUM_JOINTS).float()
+    state[:, layout.joint_vel] = torch.arange(NUM_JOINTS).float() + 100.0
+    context = torch.zeros(2, context_layout.context_dim)
+    prev_action = torch.ones(2, NUM_ACTIONS)
+
+    assert layout.policy_obs_dim == 49
+    assert layout.history_step_dim == 49
+    obs = policy_obs_from_state(
+        state,
+        context,
+        prev_action,
+        layout,
+        context_layout,
+        leg_ids=leg_ids,
+    )
+    step = history_step_from_state(
+        state,
+        prev_action,
+        layout,
+        leg_ids=leg_ids,
+        command=context[:, context_layout.command],
+    )
+    assert obs.shape == (2, 49)
+    assert step.shape == (2, 49)
+    assert torch.allclose(obs[:, 9:21], torch.arange(12).float())
+    assert torch.allclose(step[:, 6:18], torch.arange(12).float())
+    assert torch.allclose(step[:, 46:49], context[:, context_layout.command])
+
+    state_window = state.unsqueeze(1).expand(-1, 3, -1).clone()
+    action_window = prev_action.unsqueeze(1).expand(-1, 3, -1).clone()
+    context_window = context.unsqueeze(1).expand(-1, 3, -1).clone()
+    context_window[:, :, context_layout.command] = torch.tensor(
+        [[[0.1, 0.0, 0.0], [0.2, 0.0, 0.0], [0.3, 0.0, 0.0]]]
+    ).expand(2, -1, -1)
+    history = history_window_from_states(
+        state_window,
+        action_window,
+        layout,
+        leg_ids=leg_ids,
+        contexts=context_window,
+        context_layout=context_layout,
+    )
+    assert history.shape == (2, 3, 49)
+    assert torch.allclose(
+        history[:, :, 46:49],
+        context_window[:, :, context_layout.command],
+    )
+
+
+def test_body_velocity_goal_is_direct_3d_command():
+    layout, context_layout = _layout(), _context_layout()
+    state = torch.randn(3, layout.state_dim)
+    context = torch.zeros(3, context_layout.context_dim)
+    context[:, context_layout.command] = torch.tensor(
+        [[0.5, 0.0, 0.0], [0.0, -0.2, 0.0], [0.0, 0.0, 0.3]]
+    )
+
+    goal = goal_trajectory(
+        state,
+        context,
+        layout,
+        context_layout,
+        goal_length=1,
+        mode="body_velocity",
+    )
+
+    assert goal.shape == (3, 1, 3)
+    assert torch.equal(goal[:, 0], context[:, context_layout.command])
+    try:
+        goal_trajectory(
+            state,
+            context,
+            layout,
+            context_layout,
+            goal_length=2,
+            mode="body_velocity",
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("body_velocity must reject multi-frame goal_length")
+
+
+def test_scratch_contract_rejects_every_external_or_teacher_source():
+    clean = TrainConfig(
+        require_scratch=True,
+        teacher_mix=0.0,
+        teacher_mix_iters=0,
+        teacher_dagger_weight=0.0,
+        bc_steps=0,
+        actor_anchor_weight=0.0,
+    )
+    assert scratch_contract_errors(clean) == []
+    manifest = initialization_manifest(clean)
+    assert manifest["scratch_verified"]
+    assert manifest["models"] == {
+        "actor": "random",
+        "world_model": "random",
+        "critic": "random",
+    }
+
+    invalid = TrainConfig(
+        require_scratch=True,
+        teacher_checkpoint="teacher.pt",
+        actor_init="actor.pt",
+        world_model_init="wm.pt",
+        critic_init="critic.pt",
+        resume="resume.pt",
+        teacher_mix=0.3,
+        teacher_mix_iters=800,
+        teacher_dagger_weight=2.0,
+        bc_steps=1,
+        actor_anchor_weight=0.5,
+    )
+    errors = scratch_contract_errors(invalid)
+    assert len(errors) == 10
+    assert not initialization_manifest(invalid)["scratch_verified"]
 
 
 def test_policy_obs_and_history_shapes():

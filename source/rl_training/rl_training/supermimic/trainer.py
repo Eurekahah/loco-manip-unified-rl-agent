@@ -104,9 +104,74 @@ class TrainConfig:
     actor_grad_clip_value: float = 0.1
     seed: int = 0
     lr_schedule_iterations: int | None = None
+    checkpoint_iterations: tuple[int, ...] = (5000, 10000, 20000)
+    checkpoint_dir: str | None = None
+    require_scratch: bool = False
     device: str = "cuda:0"
     log_dir: str = "logs/supermimic/as2w_piperx"
     resume: str | None = None
+
+
+_EXTERNAL_INITIALIZATION_FIELDS = (
+    "teacher_checkpoint",
+    "actor_init",
+    "world_model_init",
+    "critic_init",
+    "resume",
+)
+
+
+def scratch_contract_errors(config: TrainConfig) -> list[str]:
+    """Return every condition that invalidates a no-external-actor run."""
+    errors = [
+        f"{field}={value!r}"
+        for field in _EXTERNAL_INITIALIZATION_FIELDS
+        if (value := getattr(config, field)) is not None
+    ]
+    if config.teacher_mix != 0.0:
+        errors.append(f"teacher_mix={config.teacher_mix!r}")
+    if config.teacher_mix_iters != 0:
+        errors.append(f"teacher_mix_iters={config.teacher_mix_iters!r}")
+    if config.teacher_dagger_weight != 0.0:
+        errors.append(f"teacher_dagger_weight={config.teacher_dagger_weight!r}")
+    if config.bc_steps != 0:
+        errors.append(f"bc_steps={config.bc_steps!r}")
+    if config.actor_anchor_weight != 0.0:
+        errors.append(f"actor_anchor_weight={config.actor_anchor_weight!r}")
+    return errors
+
+
+def initialization_manifest(config: TrainConfig) -> dict[str, Any]:
+    """Serializable provenance recorded in every scratch checkpoint."""
+    external = {
+        field: getattr(config, field) for field in _EXTERNAL_INITIALIZATION_FIELDS
+    }
+    errors = scratch_contract_errors(config) if config.require_scratch else []
+    return {
+        "require_scratch": bool(config.require_scratch),
+        "scratch_verified": bool(config.require_scratch and not errors),
+        "contract_errors": errors,
+        "external_paths": external,
+        "teacher_loaded": config.teacher_checkpoint is not None,
+        "behavior_cloning": config.bc_steps > 0,
+        "teacher_mix": config.teacher_mix,
+        "teacher_dagger_weight": config.teacher_dagger_weight,
+        "actor_anchor_weight": config.actor_anchor_weight,
+        "models": {
+            "actor": "random" if config.actor_init is None and config.resume is None else "loaded",
+            "world_model": (
+                "random"
+                if config.world_model_init is None and config.resume is None
+                else "loaded"
+            ),
+            "critic": (
+                "random"
+                if config.critic_init is None and config.resume is None
+                else "loaded"
+            ),
+        },
+        "seed": config.seed,
+    }
 
 
 def _set_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
@@ -127,6 +192,15 @@ class SupermimicTrainer:
         self.state_layout = state_layout
         self.context_layout = context_layout
         self.cfg = config
+        torch.manual_seed(config.seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(config.seed)
+        self.initialization = initialization_manifest(config)
+        if config.require_scratch and self.initialization["contract_errors"]:
+            raise ValueError(
+                "scratch protocol violation: "
+                + ", ".join(self.initialization["contract_errors"])
+            )
         self.reward_weights = reward_weights or RewardWeights()
         self.device = torch.device(config.device)
         self.step_dt = float(adapter.step_dt)
@@ -195,6 +269,7 @@ class SupermimicTrainer:
         self.state_scales = state_layout.state_scales(self.device)
         self.obs: Any = None
         self.iteration = 0
+        self.policy_updates = 0
         self.sim_steps = 0
         self.step_accumulator = 0.0
         self.lr_schedule_iterations = int(config.lr_schedule_iterations or config.iterations)
@@ -212,10 +287,19 @@ class SupermimicTrainer:
         self._teacher_action_abs_sum = torch.zeros((), device=self.device)
         self._actor_action_count = 0
         self._teacher_action_count = 0
+        self._train_vx_error_sum = torch.zeros((), device=self.device)
+        self._train_vy_error_sum = torch.zeros((), device=self.device)
+        self._train_wz_error_sum = torch.zeros((), device=self.device)
+        self._train_vx_sum = torch.zeros((), device=self.device)
+        self._train_wz_sum = torch.zeros((), device=self.device)
+        self._train_done_sum = torch.zeros((), device=self.device)
+        self._train_metric_count = 0
         self._priority_reward_ema: torch.Tensor | None = None
         self.log_path = os.path.join(config.log_dir, "train_log.csv")
         self.reward_log_path = os.path.join(config.log_dir, "reward_components.csv")
         os.makedirs(config.log_dir, exist_ok=True)
+        with open(os.path.join(config.log_dir, "initialization.json"), "w") as f:
+            json.dump(self.initialization, f, indent=2)
 
     def learn(self) -> None:
         torch.manual_seed(self.cfg.seed)
@@ -266,9 +350,16 @@ class SupermimicTrainer:
                 fps = self.cfg.log_every / max(now - last_log, 1e-6)
                 last_log = now
                 self._log_row(it + 1, time.time() - start, wm_loss, wm_err, pi_loss, value_loss, imag_reward, survival, lr, fps)
+            self.iteration = it + 1
             if (it + 1) % self.cfg.save_interval == 0 or it + 1 == self.cfg.iterations:
                 self.save(os.path.join(self.cfg.log_dir, "last.pt"))
-            self.iteration = it + 1
+            if it + 1 in self.cfg.checkpoint_iterations:
+                self.save(
+                    os.path.join(
+                        self.cfg.checkpoint_dir or self.cfg.log_dir,
+                        f"checkpoint_{it + 1:08d}.pt",
+                    )
+                )
 
         self.save(os.path.join(self.cfg.log_dir, "last.pt"))
         try:
@@ -330,6 +421,20 @@ class SupermimicTrainer:
             next_obs, reward, done, _ = self.adapter.step(
                 exec_action, clean_action=clean_action
             )
+            next_state = self.adapter.state()
+            command = context[..., self.context_layout.command]
+            next_split = self.state_layout.split(next_state)
+            measured_vx = next_split["lin_vel"][..., 0]
+            measured_wz = next_split["ang_vel"][..., 2]
+            self._train_vx_error_sum += (measured_vx - command[..., 0]).abs().sum()
+            self._train_vy_error_sum += (
+                next_split["lin_vel"][..., 1] - command[..., 1]
+            ).abs().sum()
+            self._train_wz_error_sum += (measured_wz - command[..., 2]).abs().sum()
+            self._train_vx_sum += measured_vx.sum()
+            self._train_wz_sum += measured_wz.sum()
+            self._train_done_sum += done.float().sum()
+            self._train_metric_count += self.adapter.num_envs
             self._sim_reward_sum += reward.mean().detach()
             self._sim_reward_count += 1
             actor_mask = ~use_teacher
@@ -343,7 +448,6 @@ class SupermimicTrainer:
             if teacher_action is not None:
                 self._teacher_action_abs_sum += teacher_action.abs().sum()
                 self._teacher_action_count += teacher_action.numel()
-            next_state = self.adapter.state()
             if self._priority_reward_ema is None:
                 self._priority_reward_ema = reward.mean().detach()
             low_reward = (self._priority_reward_ema - reward).clamp_min(0.0) / (
@@ -489,7 +593,9 @@ class SupermimicTrainer:
             torch.nn.utils.clip_grad_norm_(self.world_model.parameters(), self.cfg.grad_clip)
             self.opt_wm.step()
             losses.append(loss.detach())
-            last_errors.append(error[:, -1].detach().mean())
+            last_errors.append(
+                torch.sqrt(error[:, -1].detach().square().mean())
+            )
         return float(torch.stack(losses).mean()), float(torch.stack(last_errors).mean())
 
     def update_policy(self) -> tuple[float, float, float, float]:
@@ -505,6 +611,9 @@ class SupermimicTrainer:
             batch["hist_prev_action"],
             self.state_layout,
             self.wheel_ids,
+            self.adapter.leg_joint_ids,
+            batch["hist_context"],
+            self.context_layout,
         )
         policy_obs = policy_obs_from_state(
             state,
@@ -513,6 +622,7 @@ class SupermimicTrainer:
             self.state_layout,
             self.context_layout,
             wheel_ids=self.wheel_ids,
+            leg_ids=self.adapter.leg_joint_ids,
         )
         goal = self._goal_trajectory(state, context)
 
@@ -570,7 +680,12 @@ class SupermimicTrainer:
             prev_actions.append(prev_action.detach())
 
             next_step = history_step_from_state(
-                next_state, action, self.state_layout, self.wheel_ids
+                next_state,
+                action,
+                self.state_layout,
+                self.wheel_ids,
+                self.adapter.leg_joint_ids,
+                context[..., self.context_layout.command],
             )
             history = torch.cat([history[:, 1:], next_step.unsqueeze(1)], dim=1)
             policy_obs = policy_obs_from_state(
@@ -580,6 +695,7 @@ class SupermimicTrainer:
                 self.state_layout,
                 self.context_layout,
                 wheel_ids=self.wheel_ids,
+                leg_ids=self.adapter.leg_joint_ids,
             )
             goal = self._goal_trajectory(next_state, context)
             state, prev_action = next_state, action
@@ -619,6 +735,7 @@ class SupermimicTrainer:
                 self.actor.parameters(), self.cfg.actor_grad_clip_value
             )
         self.opt_actor.step()
+        self.policy_updates += 1
         self._update_actor_ema()
 
         self.world_model.requires_grad_(True)
@@ -808,6 +925,7 @@ class SupermimicTrainer:
                 writer.writerow(
                     [
                         "iteration",
+                        "actor_updates",
                         "wall_s",
                         "sim_steps",
                         "wm_loss",
@@ -822,6 +940,12 @@ class SupermimicTrainer:
                         "teacher_env_frac",
                         "actor_action_abs",
                         "teacher_action_abs",
+                        "train_vx_abs_error",
+                        "train_vy_abs_error",
+                        "train_wz_abs_error",
+                        "train_vx_mean",
+                        "train_wz_mean",
+                        "train_done_rate",
                         "pi_gradnorm",
                         "action_gn0",
                         "action_gn25",
@@ -880,11 +1004,19 @@ class SupermimicTrainer:
             if self._teacher_action_count > 0
             else float("nan")
         )
+        train_metric_count = max(self._train_metric_count, 1)
+        train_vx_error = float(self._train_vx_error_sum / train_metric_count)
+        train_vy_error = float(self._train_vy_error_sum / train_metric_count)
+        train_wz_error = float(self._train_wz_error_sum / train_metric_count)
+        train_vx_mean = float(self._train_vx_sum / train_metric_count)
+        train_wz_mean = float(self._train_wz_sum / train_metric_count)
+        train_done_rate = float(self._train_done_sum / train_metric_count)
         with open(self.log_path, "a", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(
                 [
                     iteration,
+                    self.policy_updates,
                     f"{wall_s:.3f}",
                     self.sim_steps,
                     f"{wm_loss:.6g}",
@@ -899,6 +1031,12 @@ class SupermimicTrainer:
                     f"{teacher_env_frac:.6g}",
                     f"{actor_action_abs:.6g}",
                     f"{teacher_action_abs:.6g}",
+                    f"{train_vx_error:.6g}",
+                    f"{train_vy_error:.6g}",
+                    f"{train_wz_error:.6g}",
+                    f"{train_vx_mean:.6g}",
+                    f"{train_wz_mean:.6g}",
+                    f"{train_done_rate:.6g}",
                     f"{self._last_actor_grad_norm:.6g}",
                     f"{self._last_action_grad_norms.get('0', float('nan')):.6g}",
                     f"{self._last_action_grad_norms.get('25', float('nan')):.6g}",
@@ -920,6 +1058,13 @@ class SupermimicTrainer:
         self._teacher_action_abs_sum.zero_()
         self._actor_action_count = 0
         self._teacher_action_count = 0
+        self._train_vx_error_sum.zero_()
+        self._train_vy_error_sum.zero_()
+        self._train_wz_error_sum.zero_()
+        self._train_vx_sum.zero_()
+        self._train_wz_sum.zero_()
+        self._train_done_sum.zero_()
+        self._train_metric_count = 0
         if self._last_reward_components:
             with open(self.reward_log_path, "a", newline="") as f:
                 writer = csv.writer(f)
@@ -938,6 +1083,8 @@ class SupermimicTrainer:
             f"sim_r {sim_reward:.4f} actor_r {actor_sim_reward:.4f} "
             f"teacher_r {teacher_sim_reward:.4f} | "
             f"action_abs {actor_action_abs:.4f}/{teacher_action_abs:.4f} "
+            f"train_err vx/vy/wz {train_vx_error:.4f}/{train_vy_error:.4f}/{train_wz_error:.4f} "
+            f"done {train_done_rate:.4f} | "
             f"actor_gn {self._last_actor_grad_norm:.4g} | "
             f"{fps:.2f} it/s | "
             + " ".join(f"{name}={value:.5f}" for name, value in self._last_reward_components.items()),
@@ -955,11 +1102,13 @@ class SupermimicTrainer:
             "opt_wm": self.opt_wm.state_dict(),
             "opt_critic": self.opt_critic.state_dict(),
             "iteration": self.iteration,
+            "policy_updates": self.policy_updates,
             "sim_steps": self.sim_steps,
             "lr_schedule_iterations": self.lr_schedule_iterations,
             "config": asdict(self.cfg),
             "state_layout": asdict(self.state_layout),
             "context_layout": asdict(self.context_layout),
+            "initialization": self.initialization,
             "actor_layout": {
                 "policy_obs_dim": self.state_layout.policy_obs_dim,
                 "history_length": self.cfg.history_length,
@@ -991,7 +1140,9 @@ class SupermimicTrainer:
         self.opt_wm.load_state_dict(checkpoint["opt_wm"])
         self.opt_critic.load_state_dict(checkpoint["opt_critic"])
         self.iteration = int(checkpoint.get("iteration", 0))
+        self.policy_updates = int(checkpoint.get("policy_updates", 0))
         self.sim_steps = int(checkpoint.get("sim_steps", 0))
+        self.initialization = checkpoint.get("initialization", self.initialization)
         if self.cfg.lr_schedule_iterations is None:
             self.lr_schedule_iterations = int(
                 checkpoint.get(

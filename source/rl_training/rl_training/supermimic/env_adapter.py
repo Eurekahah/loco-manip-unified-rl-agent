@@ -36,6 +36,8 @@ class AS2WPiperXAdapter:
         wheel_joint_regex: str = ".*_foot",
         wheel_radius: float = 0.0774,
         joint_names: list[str] | None = None,
+        leg_joint_names: list[str] | None = None,
+        history_length: int = 10,
     ):
         self.env = env.unwrapped if hasattr(env, "unwrapped") else env
         self.state_layout = state_layout
@@ -62,6 +64,22 @@ class AS2WPiperXAdapter:
         ]
         body_ids, _ = self.robot.find_bodies([wheel_body_regex], preserve_order=True)
         self.wheel_body_ids = torch.as_tensor(body_ids, device=self.device, dtype=torch.long)
+        if leg_joint_names is None:
+            self.leg_joint_ids = [
+                index
+                for index, name in enumerate(self.joint_names)
+                if index not in self.wheel_joint_ids
+            ]
+        else:
+            self.leg_joint_ids = [
+                self.joint_names.index(name)
+                for name in leg_joint_names
+                if name in self.joint_names
+            ]
+            if len(self.leg_joint_ids) != len(leg_joint_names):
+                missing = [name for name in leg_joint_names if name not in self.joint_names]
+                raise RuntimeError(f"Could not resolve leg joints: {missing}")
+        self.history_length = int(history_length)
         self.prev_action = torch.zeros(self.num_envs, state_layout.num_actions, device=self.device)
         self._fallback_history: torch.Tensor | None = None
         self._clean_history: torch.Tensor | None = None
@@ -123,6 +141,16 @@ class AS2WPiperXAdapter:
         return torch.cat([command, body_pose, ee_goal, privileged], dim=-1)
 
     def policy_obs(self, obs: Any) -> torch.Tensor:
+        if self.state_layout.observation_mode == "compact_motion":
+            return policy_obs_from_state(
+                self.state(),
+                self.context(obs),
+                self.prev_action,
+                self.state_layout,
+                self.context_layout,
+                wheel_ids=self.wheel_joint_ids,
+                leg_ids=self.leg_joint_ids,
+            )
         policy = _obs_get(obs, "policy")
         if policy is not None:
             policy = policy.clone()
@@ -136,9 +164,29 @@ class AS2WPiperXAdapter:
             self.state_layout,
             self.context_layout,
             wheel_ids=self.wheel_joint_ids,
+            leg_ids=self.leg_joint_ids,
         )
 
     def history(self, obs: Any) -> torch.Tensor:
+        if self.state_layout.observation_mode == "compact_motion":
+            context = self.context(obs)
+            step = history_step_from_state(
+                self.state(),
+                self.prev_action,
+                self.state_layout,
+                self.wheel_joint_ids,
+                self.leg_joint_ids,
+                context[..., self.context_layout.command],
+            )
+            if self._fallback_history is None:
+                self._fallback_history = step.unsqueeze(1).expand(
+                    -1, self.history_length, -1
+                ).clone()
+            else:
+                self._fallback_history = torch.cat(
+                    [self._fallback_history[:, 1:], step.unsqueeze(1)], dim=1
+                )
+            return self._fallback_history.flatten(1)
         history = _obs_get(obs, "history")
         if history is not None:
             if self._clean_history is None:
@@ -148,10 +196,16 @@ class AS2WPiperXAdapter:
                 self._clean_history = clean
             return self._clean_history.flatten(1)
         step = history_step_from_state(
-            self.state(), self.prev_action, self.state_layout, self.wheel_joint_ids
+            self.state(),
+            self.prev_action,
+            self.state_layout,
+            self.wheel_joint_ids,
+            self.leg_joint_ids,
         )
         if self._fallback_history is None:
-            self._fallback_history = step.unsqueeze(1).expand(-1, 10, -1).clone()
+            self._fallback_history = step.unsqueeze(1).expand(
+                -1, self.history_length, -1
+            ).clone()
         else:
             self._fallback_history = torch.cat([self._fallback_history[:, 1:], step.unsqueeze(1)], dim=1)
         return self._fallback_history.flatten(1)
@@ -166,6 +220,8 @@ class AS2WPiperXAdapter:
     def _advance_clean_history(
         self, obs: Any, clean_action: torch.Tensor, done: torch.Tensor
     ) -> None:
+        if self.state_layout.observation_mode == "compact_motion":
+            return
         history = _obs_get(obs, "history")
         if history is None:
             return

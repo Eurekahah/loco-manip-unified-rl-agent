@@ -45,3 +45,38 @@ gym.register(
         )
     },
 )
+
+gym.register(
+    id="Supermimic-AS2W-PiperX-Scratch-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.config.as2w_piperx_env_cfg:AS2WPiperXSupermimicScratchEnvCfg"
+        )
+    },
+)
+
+gym.register(
+    id="Supermimic-AS2W-PiperX-Scratch-play-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.config.as2w_piperx_env_cfg:"
+            "AS2WPiperXSupermimicScratchEnvCfg_PLAY"
+        )
+    },
+)
+
+gym.register(
+    id="Supermimic-AS2W-PiperX-Scratch-3D-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.config.as2w_piperx_env_cfg:"
+            "AS2WPiperXSupermimicScratch3DEnvCfg"
+        )
+    },
+)

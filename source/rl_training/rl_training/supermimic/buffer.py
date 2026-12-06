@@ -142,6 +142,7 @@ class ReplayBuffer:
             "ep_step": ep_step,
             "hist_state": self.state[hist_rows, hist_envs],
             "hist_prev_action": self.prev_action[hist_rows, hist_envs],
+            "hist_context": self.context[hist_rows, hist_envs],
         }
 
 

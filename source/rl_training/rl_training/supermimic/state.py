@@ -30,6 +30,7 @@ import torch
 GOAL_MODE_DIMS = {
     "velocity": 6,
     "waypoint": 9,
+    "body_velocity": 3,
 }
 
 
@@ -50,6 +51,7 @@ class StateLayout:
     num_joints: int
     num_actions: int
     num_feet: int = 4
+    observation_mode: str = "full"
 
     @property
     def lin_vel(self) -> slice:
@@ -81,10 +83,20 @@ class StateLayout:
 
     @property
     def history_step_dim(self) -> int:
+        if self.observation_mode == "compact_motion":
+            return 6 + 3 + 2 * 12 + self.num_actions
+        if self.observation_mode != "full":
+            raise ValueError(f"unknown observation mode {self.observation_mode!r}")
         return 6 + 2 * self.num_joints + self.num_actions
 
     @property
     def policy_obs_dim(self) -> int:
+        if self.observation_mode == "compact_motion":
+            # ang_vel + gravity + command + 12 leg positions + 12 leg velocities
+            # + previous action. Fixed arm/EE/body-pose terms are omitted.
+            return 6 + 3 + 2 * 12 + self.num_actions
+        if self.observation_mode != "full":
+            raise ValueError(f"unknown observation mode {self.observation_mode!r}")
         return 6 + 3 + 2 * self.num_joints + self.num_actions + 7 + 3
 
     def split(self, state: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -166,10 +178,30 @@ def policy_obs_from_state(
     layout: StateLayout,
     context_layout: ContextLayout,
     wheel_ids: Sequence[int] | None = None,
+    leg_ids: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Reconstruct the 83-D policy observation without the observation manager."""
     s = layout.split(state)
     cmd = context[..., context_layout.command]
+    if layout.observation_mode == "compact_motion":
+        if leg_ids is None or len(leg_ids) != 12:
+            raise ValueError("compact_motion observations require exactly 12 leg_ids")
+        index = torch.as_tensor(list(leg_ids), device=state.device, dtype=torch.long)
+        joint_pos = s["joint_pos"].index_select(-1, index)
+        joint_vel = s["joint_vel"].index_select(-1, index)
+        return torch.cat(
+            [
+                s["ang_vel"] * 0.25,
+                s["gravity"],
+                cmd,
+                joint_pos,
+                joint_vel * 0.05,
+                prev_action,
+            ],
+            dim=-1,
+        )
+    if layout.observation_mode != "full":
+        raise ValueError(f"unknown observation mode {layout.observation_mode!r}")
     body_pose = context[..., context_layout.body_pose]
     ee_goal = context[..., context_layout.ee_goal]
     joint_pos = _zero_wheels(s["joint_pos"], wheel_ids)
@@ -323,6 +355,12 @@ def goal_trajectory(
     step_dt: float = 0.02,
 ) -> torch.Tensor:
     """Build the configured future-goal representation."""
+    if mode == "body_velocity":
+        if goal_length != 1:
+            raise ValueError("body_velocity goals require goal_length=1")
+        # A direct one-frame body-frame velocity command. It deliberately has
+        # no integrated waypoint, posture, or global-position component.
+        return context[..., context_layout.command].unsqueeze(-2)
     if mode == "velocity":
         return command_goal_trajectory(
             state,
@@ -351,9 +389,30 @@ def history_step_from_state(
     prev_action: torch.Tensor,
     layout: StateLayout,
     wheel_ids: Sequence[int] | None = None,
+    leg_ids: Sequence[int] | None = None,
+    command: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Reconstruct one 70-D adaptation-history frame."""
     s = layout.split(state)
+    if layout.observation_mode == "compact_motion":
+        if leg_ids is None or len(leg_ids) != 12:
+            raise ValueError("compact_motion history requires exactly 12 leg_ids")
+        if command is None or command.shape[-1] != 3:
+            raise ValueError("compact_motion history requires a 3-D command")
+        index = torch.as_tensor(list(leg_ids), device=state.device, dtype=torch.long)
+        return torch.cat(
+            [
+                s["ang_vel"],
+                s["gravity"],
+                s["joint_pos"].index_select(-1, index),
+                s["joint_vel"].index_select(-1, index),
+                prev_action,
+                command,
+            ],
+            dim=-1,
+        )
+    if layout.observation_mode != "full":
+        raise ValueError(f"unknown observation mode {layout.observation_mode!r}")
     joint_pos = _zero_wheels(s["joint_pos"], wheel_ids)
     return torch.cat([s["ang_vel"], s["gravity"], joint_pos, s["joint_vel"], prev_action], dim=-1)
 
@@ -363,10 +422,24 @@ def history_window_from_states(
     prev_actions: torch.Tensor,
     layout: StateLayout,
     wheel_ids: Sequence[int] | None = None,
+    leg_ids: Sequence[int] | None = None,
+    contexts: torch.Tensor | None = None,
+    context_layout: ContextLayout | None = None,
 ) -> torch.Tensor:
     """Build ``(B, H, history_step_dim)`` from a state/action window."""
+    if layout.observation_mode == "compact_motion" and contexts is None:
+        raise ValueError("compact_motion history requires per-step contexts")
+    if contexts is not None and context_layout is None:
+        raise ValueError("contexts require context_layout")
     steps = [
-        history_step_from_state(states[:, i], prev_actions[:, i], layout, wheel_ids)
+        history_step_from_state(
+            states[:, i],
+            prev_actions[:, i],
+            layout,
+            wheel_ids,
+            leg_ids,
+            None if contexts is None else contexts[:, i, context_layout.command],
+        )
         for i in range(states.shape[1])
     ]
     return torch.stack(steps, dim=1)
