@@ -141,3 +141,22 @@ push，运行同样 20 条命令 × 1000 steps。全部 `fall_rate=0`：
 recordings/supermimic_scratch_s2/best_balanced_iter5000_combined_12s_h264.mp4
 recordings/supermimic_scratch_s2/s2_training_curves_12s_h264.mp4
 ```
+
+### 单轴方向视频
+
+以下视频均使用 balanced 5k 策略，单环境、640×360、10 秒（500 steps）：
+
+| 命令 | 实测 vx/vy/wz | 摔倒 |
+|---|---|---|
+| `vx=+0.5` | `0.505/0.000/-0.003` | 0 |
+| `vx=-0.5` | `-0.607/-0.010/-0.018` | 0 |
+| `vy=+0.5` | `0.009/0.472/-0.000` | 0 |
+| `vy=-0.5` | `-0.045/-0.464/-0.027` | 0 |
+| `wz=+0.5` | `-0.002/0.033/0.479` | 0 |
+| `wz=-0.5` | `-0.075/-0.019/-0.484` | 0 |
+
+视频目录：
+
+```text
+recordings/supermimic_scratch_s2/axes/
+```

@@ -58,3 +58,22 @@ checkpoints/supermimic_scratch/s2_3d/best_balanced_iter5000_actor_ema_jit.pt
 - S1 策略仍存在少量非指令 yaw 漂移；
 - S2 10k 相比 5k 出现 vx/vy/wz 的 checkpoint trade-off；
 - 尚无同任务、同观测的 from-scratch PPO 严格对照，因此不能给出正式加速比。
+
+## 指标口径
+
+训练中的 `wm_loss` 是 58 个归一化状态维度的平方误差之和，不是这些维度的
+平均值，也不是单位一致的 RMSE。例如 loss `20` 约等价于
+`20 / 58 = 0.345` 的归一化每维 MSE、约 `0.587` 的归一化 RMSE。
+独立 8-step 开环评测更接近可解释口径：S1 20k 为 `0.724`，S2 5k/10k 为
+`0.684/0.665`。其中 lin-vel RMSE 约 `0.057 m/s`，body-height RMSE 约
+`0.0013 m`，主要剩余误差来自高动态关节状态。
+
+真实 reward 是每 `0.02 s` 控制步的加权值。任务主奖励
+`track_lin_vel_xy_exp` 最高贡献 `2*0.02=0.04`，`track_ang_vel_z_exp`
+最高贡献 `0.02`，其他项和正则在两者基础上增减。因此 real reward `0.01–0.055`
+是正常量级；`0.055` 已接近非常高的逐步跟踪收益，`0.013` 则表示高速/组合
+命令下存在明显动作、力矩和接触代价。
+
+checkpoint 选择使用固定命令 rollout 的实时 vx/vy/wz、摔倒率和生存时间，
+不使用训练内或 imagined reward。固定命令评测会强制每个环境执行指定命令，
+避免随机命令分布和训练 reward 正则项掩盖部署指标。
