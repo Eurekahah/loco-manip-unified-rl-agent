@@ -1,12 +1,12 @@
 # AS2W-PiperX H85D435 盲爬楼梯训练记录
 
-日期：2026-12-05
+日期：2026-12-07
 
 分支：`codex/blind-wheeled-stair-research`
 
 机器人：`AS2W_PiperX_HeadMount_H85D435`
 
-## 0. 可复现 Recipe（2026-12-06 修正版）
+## 0. 可复现 Recipe（2026-12-07 reset 修正后已验证）
 
 这是下一 session 应使用的训练 recipe。关键修正是楼梯 reset 必须从中心平台出生：
 
@@ -18,6 +18,68 @@ y = (0.0, 0.0)
 原因是倒金字塔中心平台只有 `1.5 x 1.5 m`，继承的 `+-1.0 m` reset 会把机器人放到
 平台边缘甚至平台外。修正后零动作静置时四轮轮心都在平台上方约 `0.077 m`，
 接触力正常。
+
+### 已验证产物
+
+本次从 reset 修正后重新训练，不使用旧楼梯 checkpoint 作为最终交付：
+
+```text
+Easy run:
+  logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_stairs/
+    2026-12-06_22-53-35_local_h85d435_stairs_easy_800/model_799.pt
+Main run:
+  logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_stairs/
+    2026-12-07_00-37-08_local_h85d435_stairs_main_1200/model_1199.pt
+最终选择:
+  .../2026-12-07_00-37-08_local_h85d435_stairs_main_1200/model_1199.pt
+部署导出:
+  .../exported_deploy/policy.pt
+  .../exported_deploy/policy.onnx
+  .../exported_deploy/policy_layout.json
+```
+
+Main 最终训练指标：
+
+```text
+mean reward = 27.11
+mean episode length = 994.54
+mean terrain level = 6.03
+rolling_fall_rate = 1.79%
+level_flat = 6.13
+level_pyramid_stairs (down) = 6.16
+level_pyramid_stairs_inv (up) = 5.91
+```
+
+固定地形评测使用 `vx=0.3 m/s`、32 envs、600 steps、seed 42、`--no_push`：
+
+| 地形 | 终止 episode | 平均位移 | root z 增益 | 最小轮接触 Fz | 穿地 env 比例 |
+|---|---:|---:|---:|---:|---:|
+| up-mid | 0 | 3.33 m | +0.54 m | -11.4 N | 0 |
+| up-hard | 0 | 2.87 m | +0.72 m | -89.2 N | 0 |
+| down-mid | 0 | 3.52 m | -0.53 m | ~0 N | 0 |
+| down-hard | 11 | 2.73 m | -0.62 m | ~0 N | 0 |
+
+`model_1199` 在 up-mid 和 up-hard 都没有在 600 步内摔倒，且四个轮心都没有
+出现穿地。down-hard 仍有 11 个姿态终止，说明当前 recipe 的主要成果是上楼；
+下楼最高档仍应继续优化。
+
+平地回归 `History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Attitude-play-v0`：
+
+```text
+0,0,0       : 0 终止，位移 0.211 m
+0.3,0,0     : 0 终止，位移 1.889 m
+```
+
+导出校验：
+
+```text
+policy_obs = 83
+history = 10 x 70
+action = 16
+TorchScript vs eager max error = 0
+ONNX vs TorchScript max error = 1.431e-06
+dynamic batch 1 and 5 checked
+```
 
 ### 训练阶段
 
@@ -88,22 +150,22 @@ History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-play-down-hard-v0
 - 固定地形摔倒率；
 - 是否只靠前轮支撑或后腿拖地。
 
-### 训练时间估算
+### 训练时间估算（实测）
 
-本机 `4096 envs` 实测约 `7.5-8.0 s/iteration`：
+本机 `4096 envs` 的 reset 修正后实测：
 
 ```text
-Easy 800 约 1h45m
-Main 1200 约 2h40m
-合计约 4h25m
+Easy 800 约 1h43m
+Main 1200 约 2h52m
+合计约 4h35m
 Up-focus 800 再加约 1h40m
 ```
 
 实际启动后应以日志前 20 iteration 的平均 `Iteration time` 重新估算，并设置
 训练完成前约 10 分钟的唤醒触发器。
 
-> 本文件后半部分的历史结果是在 reset 修正前得到的，只保留作问题分析，
-> 不能作为最终上楼验收。修正 reset 后必须重新训练和评测。
+> 第 7-9 节保留的是 reset 修正前/中间实验，只用于问题分析，不能作为
+> 最终上楼验收。最终结果以本节和第 0 节为准。
 
 ## 1. 为什么重做
 
@@ -248,7 +310,9 @@ iterations = 1200
 logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_stairs
 ```
 
-## 7. 首轮验证
+## 7. 历史实验（reset 修正前/中间结果，勿作为最终 recipe）
+
+以下结果用于解释早期训练为什么没有稳定学会上楼；最终交付只看第 0 节。
 
 高噪声 `init_noise_std=1.0`、`lr=1e-3` 的首次从零运行在 30 iteration
 内摔倒率接近 100%，终止几乎全部是 `bad_orientation_2`。改为低噪声
@@ -396,7 +460,10 @@ level_pyramid_stairs_inv = 0.19
 与主训练 `model_900` 的 0.236 m / 0.094 m 相比没有提升，且平均位移更低。
 因此最终仍选择 Main `model_900.pt`，Up-focus 没有产出更优 checkpoint。
 
-### 最终交付 checkpoint
+### 历史 checkpoint（reset 修正前，不是最终交付）
+
+以下 checkpoint 早于最终 reset 修正训练，只保留作对照；最终交付是第 0 节的
+`2026-12-07_00-37-08_local_h85d435_stairs_main_1200/model_1199.pt`。
 
 ```text
 logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_stairs/

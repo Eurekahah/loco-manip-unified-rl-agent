@@ -109,6 +109,11 @@ parser.add_argument(
 parser.add_argument("--label", type=str, default=None, help="表里的策略名（默认取 checkpoint 的父目录名）")
 parser.add_argument("--out", type=str, default=None, help="把结果 JSON 写到这里")
 parser.add_argument(
+    "--stair_metrics",
+    action="store_true",
+    help="记录楼梯验收所需的 root z 增益、四轮接触占比/接触力和负接触力穿地事件",
+)
+parser.add_argument(
     "--low-speed-filter",
     action=argparse.BooleanOptionalAction,
     default=True,
@@ -229,6 +234,27 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     term._resample_command = lambda env_ids: None  # noqa: ARG005
 
     robot = unwrapped.scene["robot"]
+    stair_sensor = None
+    stair_foot_ids: list[int] = []
+    stair_foot_names: list[str] = []
+    stair_sensor_foot_ids: list[int] = []
+    stair_front_ids: list[int] = []
+    stair_rear_ids: list[int] = []
+    if args_cli.stair_metrics:
+        stair_sensor = unwrapped.scene.sensors.get("contact_forces")
+        if stair_sensor is None:
+            raise RuntimeError("--stair_metrics 需要场景中存在 contact_forces 接触传感器")
+        stair_foot_ids, stair_foot_names = robot.find_bodies(".*_foot", preserve_order=True)
+        stair_sensor_foot_ids, _ = stair_sensor.find_bodies(".*_foot", preserve_order=True)
+        if len(stair_foot_ids) != 4 or len(stair_sensor_foot_ids) != 4:
+            raise RuntimeError(
+                "楼梯指标需要四个轮体："
+                f"robot={stair_foot_names}, sensor={len(stair_sensor_foot_ids)}"
+            )
+        stair_front_ids = [i for i, name in enumerate(stair_foot_names) if name.startswith(("FL_", "FR_"))]
+        stair_rear_ids = [i for i, name in enumerate(stair_foot_names) if name.startswith(("RL_", "RR_"))]
+        if len(stair_front_ids) != 2 or len(stair_rear_ids) != 2:
+            raise RuntimeError(f"无法从轮体名识别前后轮：{stair_foot_names}")
     term_names = list(unwrapped.termination_manager.active_terms)
     print(f"[INFO] 终止项：{term_names}")
 
@@ -274,6 +300,18 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         term_counts = {name: 0 for name in term_names}
         start_xy = robot.data.root_pos_w[:, :2].clone()
         start_heading = robot.data.heading_w.clone()
+        stair_state = None
+        if args_cli.stair_metrics:
+            stair_state = {
+                "start_root_z": robot.data.root_pos_w[:, 2].clone(),
+                "root_z_gain_sum": torch.zeros(n_envs, device=device),
+                "root_z_gain_max": torch.zeros(n_envs, device=device),
+                "wheel_force_z_sum": torch.zeros(n_envs, 4, device=device),
+                "wheel_contact_steps": torch.zeros(n_envs, 4, device=device),
+                "wheel_min_force_z": torch.full((n_envs, 4), float("inf"), device=device),
+                "wheel_center_z_sum": torch.zeros(n_envs, 4, device=device),
+                "samples": 0,
+            }
 
         for _ in range(args_cli.steps):
             # 误差用"动作施加前"的状态算，避免把 done env 的 reset 状态算进来
@@ -281,6 +319,27 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             ang_vel_z = robot.data.root_ang_vel_b[:, 2]
             err_xy = torch.norm(cmd_t[:, :2] - lin_vel, dim=-1)
             err_yaw = torch.abs(cmd_t[:, 2] - ang_vel_z)
+            if stair_state is not None:
+                root_z_gain = robot.data.root_pos_w[:, 2] - stair_state["start_root_z"]
+                stair_state["root_z_gain_sum"] += root_z_gain
+                stair_state["root_z_gain_max"] = torch.maximum(
+                    stair_state["root_z_gain_max"], root_z_gain
+                )
+                wheel_center_z = robot.data.body_pos_w[:, stair_foot_ids, 2]
+                stair_state["wheel_center_z_sum"] += (
+                    wheel_center_z - unwrapped.scene.env_origins[:, 2:3]
+                )
+                wheel_forces_z_history = stair_sensor.data.net_forces_w_history[
+                    :, :, stair_sensor_foot_ids, 2
+                ]
+                wheel_forces_z = wheel_forces_z_history[:, -1, :]
+                stair_state["wheel_force_z_sum"] += wheel_forces_z
+                stair_state["wheel_contact_steps"] += (wheel_forces_z > 5.0).float()
+                stair_state["wheel_min_force_z"] = torch.minimum(
+                    stair_state["wheel_min_force_z"],
+                    wheel_forces_z_history.amin(dim=1),
+                )
+                stair_state["samples"] += 1
             term.vel_command_b[:] = cmd_t
             with torch.inference_mode():
                 obs, rew, dones, _ = env.step(policy(obs))
@@ -306,6 +365,60 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         n_ep = len(ep_returns)
         disp_xy = float(torch.norm(robot.data.root_pos_w[:, :2] - start_xy, dim=1).mean())
         disp_yaw = float((robot.data.heading_w - start_heading).abs().mean())
+        stair_metrics = None
+        if stair_state is not None:
+            samples = max(int(stair_state["samples"]), 1)
+            root_z_gain = robot.data.root_pos_w[:, 2] - stair_state["start_root_z"]
+            wheel_contact_fraction = stair_state["wheel_contact_steps"] / samples
+            wheel_mean_force_z = stair_state["wheel_force_z_sum"] / samples
+            wheel_mean_center_z = stair_state["wheel_center_z_sum"] / samples
+            wheel_center_z = robot.data.body_pos_w[:, stair_foot_ids, 2] - unwrapped.scene.env_origins[:, 2:3]
+            stair_metrics = {
+                "root_z_gain_mean_m": float(root_z_gain.mean()),
+                "root_z_gain_p50_m": float(torch.quantile(root_z_gain, 0.5)),
+                "root_z_gain_max_mean_m": float(stair_state["root_z_gain_max"].mean()),
+                "root_z_gain_step_mean_m": float(stair_state["root_z_gain_sum"].mean() / samples),
+                "wheel_contact_fraction": {
+                    name: float(wheel_contact_fraction[:, i].mean())
+                    for i, name in enumerate(stair_foot_names)
+                },
+                "wheel_mean_contact_fz_n": {
+                    name: float(wheel_mean_force_z[:, i].mean())
+                    for i, name in enumerate(stair_foot_names)
+                },
+                "wheel_min_contact_fz_n": {
+                    name: float(stair_state["wheel_min_force_z"][:, i].min())
+                    for i, name in enumerate(stair_foot_names)
+                },
+                "wheel_center_z_rel_origin_end_m": {
+                    name: float(wheel_center_z[:, i].mean())
+                    for i, name in enumerate(stair_foot_names)
+                },
+                "wheel_center_z_rel_origin_mean_m": {
+                    name: float(wheel_mean_center_z[:, i].mean())
+                    for i, name in enumerate(stair_foot_names)
+                },
+                "front_contact_fraction": float(
+                    wheel_contact_fraction[:, stair_front_ids].mean()
+                ),
+                "rear_contact_fraction": float(
+                    wheel_contact_fraction[:, stair_rear_ids].mean()
+                ),
+                "rear_to_front_contact_fraction": float(
+                    wheel_contact_fraction[:, stair_rear_ids].mean()
+                    / wheel_contact_fraction[:, stair_front_ids].mean().clamp(min=1.0e-6)
+                ),
+                "front_mean_contact_fz_n": float(
+                    wheel_mean_force_z[:, stair_front_ids].mean()
+                ),
+                "rear_mean_contact_fz_n": float(
+                    wheel_mean_force_z[:, stair_rear_ids].mean()
+                ),
+                "penetration_env_fraction": float(
+                    (stair_state["wheel_min_force_z"] < -1000.0).any(dim=1).float().mean()
+                ),
+                "min_contact_fz_n": float(stair_state["wheel_min_force_z"].min()),
+            }
         row = {
             "label": label,
             "checkpoint": ckpt,
@@ -323,6 +436,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             "disp_yaw": disp_yaw,
             "termination_rate": {k: (v / n_ep if n_ep else None) for k, v in term_counts.items()},
             "termination_counts": term_counts,
+            "stair_metrics": stair_metrics,
         }
         rows.append(row)
         print(
@@ -332,6 +446,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             f"disp_xy={row['disp_xy']:.3f}m  disp_yaw={row['disp_yaw']:.3f}rad  "
             f"摔倒={sum(term_counts.get(k, 0) for k in ('bad_orientation_2', 'root_height_below_minimum')) / max(n_ep, 1):.4f}"
         )
+        if stair_metrics is not None:
+            print(
+                f"[STAIR] z_gain={stair_metrics['root_z_gain_mean_m']:+.3f}m  "
+                f"contact_front={stair_metrics['front_contact_fraction']:.3f}  "
+                f"contact_rear={stair_metrics['rear_contact_fraction']:.3f}  "
+                f"min_fz={stair_metrics['min_contact_fz_n']:+.1f}N  "
+                f"penetration_envs={stair_metrics['penetration_env_fraction']:.3f}"
+            )
 
     # ---------------- 汇总表（Markdown） ----------------
     print("\n### 固定命令 eval —— " + label)
@@ -365,6 +487,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             "step_dt": dt,
             "low_speed_filter": bool(args_cli.low_speed_filter),
             "low_speed_filter_applied": low_speed_filter_applied,
+            "stair_metrics_enabled": bool(args_cli.stair_metrics),
             "results": rows,
         }
         out_path = os.path.abspath(args_cli.out)
