@@ -54,6 +54,64 @@ def track_ang_vel_z_exp(
     return reward
 
 
+def opposite_base_velocity(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    command_threshold: float = 0.05,
+) -> torch.Tensor:
+    """Penalize base motion opposite to the commanded forward direction.
+
+    The stair tasks use a non-negative ``vx`` command.  A blind policy can
+    otherwise learn to lean into a riser and command a negative body velocity
+    while the wheel is still trying to drive forward.
+    """
+    asset: RigidObject = env.scene[asset_cfg.name]
+    command = env.command_manager.get_command(command_name)[:, 0]
+    velocity = asset.data.root_lin_vel_b[:, 0]
+    active = command.abs() > command_threshold
+    return torch.clamp(-torch.sign(command) * velocity, min=0.0) * active.float()
+
+
+def opposite_wheel_velocity(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot", joint_names=".*_wheel_joint"),
+    command_threshold: float = 0.05,
+) -> torch.Tensor:
+    """Penalize wheel velocity opposite to the commanded forward direction."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    command = env.command_manager.get_command(command_name)[:, 0]
+    wheel_velocity = asset.data.joint_vel[:, asset_cfg.joint_ids]
+    active = command.abs() > command_threshold
+    violation = torch.clamp(-torch.sign(command).unsqueeze(-1) * wheel_velocity, min=0.0)
+    return violation.sum(dim=1) * active.float()
+
+
+def wheel_spin_excess(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot", joint_names=".*_wheel_joint"),
+    feet_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names=".*wheel"),
+    wheel_radius: float = 0.0774,
+    speed_margin: float = 0.1,
+    slip_ratio: float = 0.8,
+    command_threshold: float = 0.05,
+) -> torch.Tensor:
+    """Penalize wheel spin that is not explained by foot translation.
+
+    This suppresses the common stair exploit where the policy keeps the wheel
+    spinning against a riser while the body is nearly stationary.
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    command = env.command_manager.get_command(command_name)[:, 0]
+    wheel_surface_speed = torch.abs(asset.data.joint_vel[:, asset_cfg.joint_ids]) * wheel_radius
+    foot_speed = torch.linalg.norm(asset.data.body_lin_vel_w[:, feet_cfg.body_ids, :2], dim=-1)
+    excess = torch.clamp(slip_ratio * wheel_surface_speed - foot_speed - speed_margin, min=0.0)
+    active = command.abs() > command_threshold
+    return excess.sum(dim=1) * active.float()
+
+
 def track_lin_vel_xy_yaw_frame_exp(
     env, std: float, command_name: str, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
 ) -> torch.Tensor:
@@ -554,6 +612,90 @@ def feet_clearance(
     # no reward for zero command
     reward *= torch.norm(env.command_manager.get_command(command_name), dim=1) > 0.1
     return reward
+
+
+def feet_air_time_capped(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    sensor_cfg: SceneEntityCfg,
+    threshold: float,
+    max_bonus: float = 0.1,
+) -> torch.Tensor:
+    """Reward swing time above a threshold, capped to prevent unnaturally slow steps."""
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    first_contact = contact_sensor.compute_first_contact(env.step_dt)[:, sensor_cfg.body_ids]
+    last_air_time = contact_sensor.data.last_air_time[:, sensor_cfg.body_ids]
+    bonus = torch.clamp(last_air_time - threshold, max=max_bonus)
+    reward = torch.sum(bonus * first_contact, dim=1)
+    reward *= torch.norm(env.command_manager.get_command(command_name), dim=1) > 0.1
+    return reward
+
+
+def feet_clearance_above_stance(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    min_clearance: float = 0.02,
+    max_clearance: float = 0.10,
+    speed_scale: float = 0.2,
+    contact_threshold: float = 1.0,
+) -> torch.Tensor:
+    """Reward swing wheels that clear the lowest loaded wheel.
+
+    Heights are measured along world vertical in a yaw-aligned body frame. Using
+    the lowest loaded wheel instead of a fixed nominal height avoids rewarding a
+    constant body-frame offset on stairs and remains meaningful when climbing.
+    """
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    asset: Articulation = env.scene[asset_cfg.name]
+
+    foot_pos_w = asset.data.body_pos_w[:, asset_cfg.body_ids, :]
+    n_env, n_feet = foot_pos_w.shape[:2]
+    rel_w = foot_pos_w - asset.data.root_pos_w[:, None, :]
+    quat = math_utils.yaw_quat(asset.data.root_quat_w)[:, None, :].expand(-1, n_feet, -1).reshape(-1, 4)
+    foot_z_b = math_utils.quat_apply_inverse(quat, rel_w.reshape(-1, 3)).reshape(n_env, n_feet, 3)[..., 2]
+
+    forces = contact_sensor.data.net_forces_w_history[:, :, sensor_cfg.body_ids, :]
+    in_contact = forces.norm(dim=-1).amax(dim=1) > contact_threshold
+    stance_z = torch.where(in_contact, foot_z_b, torch.full_like(foot_z_b, float("inf"))).min(dim=1).values
+    stance_z = torch.where(torch.isfinite(stance_z), stance_z, foot_z_b.min(dim=1).values)
+
+    clearance = foot_z_b - stance_z[:, None]
+    clearance = torch.clamp(clearance - min_clearance, min=0.0, max=max_clearance)
+    foot_speed_xy = asset.data.body_lin_vel_w[:, asset_cfg.body_ids, :2].norm(dim=-1)
+    swing_weight = torch.tanh(foot_speed_xy / speed_scale) * (~in_contact).float()
+    reward = torch.sum(clearance * swing_weight, dim=1)
+    reward *= torch.norm(env.command_manager.get_command(command_name), dim=1) > 0.1
+    return reward
+
+
+def velocity_stall(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    fraction: float = 0.5,
+    min_command: float = 0.1,
+) -> torch.Tensor:
+    """Penalize forward-speed shortfall so parking against a riser cannot be safe."""
+    asset: RigidObject = env.scene[asset_cfg.name]
+    command = env.command_manager.get_command(command_name)[:, :2]
+    command_speed = torch.norm(command, dim=1)
+    velocity = asset.data.root_lin_vel_b[:, :2]
+    speed_along_command = torch.sum(velocity * command, dim=1) / command_speed.clamp(min=1.0e-6)
+    shortfall = torch.clamp(fraction * command_speed - speed_along_command, min=0.0)
+    return shortfall * (command_speed > min_command).float()
+
+
+def excessive_negative_foot_contact(
+    env: ManagerBasedRLEnv,
+    sensor_cfg: SceneEntityCfg,
+    threshold: float = 1000.0,
+) -> torch.Tensor:
+    """Terminate deep wheel penetration detected as a large negative contact force."""
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    forces_z = contact_sensor.data.net_forces_w_history[:, :, sensor_cfg.body_ids, 2]
+    return torch.amin(forces_z, dim=(1, 2)) < -threshold
 
 
 def feet_distance_y_exp(

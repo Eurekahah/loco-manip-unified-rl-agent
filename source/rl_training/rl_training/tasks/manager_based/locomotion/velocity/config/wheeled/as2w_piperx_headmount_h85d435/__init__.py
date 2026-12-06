@@ -16,6 +16,10 @@ Tasks:
 * ``Visualize-AS2W-PiperX-HeadMount-H85D435-v0``               - standstill visualization.
 * ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Attitude-v0`` - local
   fine-tune: vx in [-1, 1], pitch +/-0.35 rad, roll = 0, no upward reward.
+* ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-Easy-v0`` - blind
+  stair warm-up with 0.03-0.08 m risers.
+* ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-v0`` - blind stair
+  training with 0.04-0.12 m risers and a fall-gated curriculum.
 """
 
 import gymnasium as gym
@@ -68,5 +72,129 @@ gym.register(
     kwargs={
         "env_cfg_entry_point": f"{__name__}.low_level.attitude_env_cfg:AS2WPiperXH85D435AttitudeEnvCfg_PLAY",
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.attitude_rsl_rl_ppo_cfg:AS2WPiperXH85D435AttitudePPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-Easy-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.stair_env_cfg:AS2WPiperXH85D435StairEasyEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435StairWarmupPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.low_level.stair_env_cfg:AS2WPiperXH85D435StairEnvCfg",
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435StairPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-UpFocus-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.stair_env_cfg:AS2WPiperXH85D435StairUpFocusEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435StairUpFocusPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-play-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.stair_env_cfg:AS2WPiperXH85D435StairEnvCfg_PLAY"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435StairPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-play-mid-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.stair_env_cfg:AS2WPiperXH85D435StairEnvCfg_PLAY_MID"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435StairPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-play-up-mid-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.stair_env_cfg:AS2WPiperXH85D435StairEnvCfg_PLAY_UP_MID"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435StairPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-play-up-hard-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.stair_env_cfg:AS2WPiperXH85D435StairEnvCfg_PLAY_UP_HARD"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435StairPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-play-down-mid-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.stair_env_cfg:AS2WPiperXH85D435StairEnvCfg_PLAY_DOWN_MID"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435StairPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-play-down-hard-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.stair_env_cfg:AS2WPiperXH85D435StairEnvCfg_PLAY_DOWN_HARD"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435StairPPORunnerCfg"
+        ),
     },
 )

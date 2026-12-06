@@ -109,6 +109,7 @@ class _Data:
     def __init__(self, n: int):
         self.joint_vel = torch.zeros(n, 4)
         self.root_lin_vel_b = torch.zeros(n, 3)
+        self.body_lin_vel_w = torch.zeros(n, 4, 3)
         self.root_pos_w = torch.zeros(n, 3)
         self.applied_torque = torch.zeros(n, 4)
 
@@ -249,3 +250,119 @@ def test_wheel_diff_and_torque_are_opt_in_math(rewards_module):
         env, command_name="base_velocity", asset_cfg=_wheel_cfg(module)
     )
     torch.testing.assert_close(tau, torch.tensor([0.0, 4.0]))
+
+
+def test_opposite_base_velocity_penalizes_backward_motion(rewards_module):
+    module = rewards_module
+    env = _env(cmd_xy=(0.5, 0.0), n=2)
+    env.scene["robot"].data.root_lin_vel_b[:, 0] = torch.tensor([0.2, -0.2])
+    out = module.opposite_base_velocity(
+        env,
+        command_name="base_velocity",
+        asset_cfg=module.SceneEntityCfg("robot"),
+    )
+    torch.testing.assert_close(out, torch.tensor([0.0, 0.2]))
+
+
+def test_opposite_wheel_velocity_penalizes_counter_rotation(rewards_module):
+    module = rewards_module
+    env = _env(cmd_xy=(0.5, 0.0), n=2)
+    env.scene["robot"].data.joint_vel = torch.tensor(
+        [
+            [0.5, 0.5, 0.5, 0.5],
+            [0.5, -0.5, 0.5, -0.5],
+        ]
+    )
+    out = module.opposite_wheel_velocity(
+        env,
+        command_name="base_velocity",
+        asset_cfg=_wheel_cfg(module),
+    )
+    torch.testing.assert_close(out, torch.tensor([0.0, 1.0]))
+
+
+def test_wheel_spin_excess_penalizes_unexplained_wheel_speed(rewards_module):
+    module = rewards_module
+    env = _env(cmd_xy=(0.5, 0.0), n=1)
+    env.scene["robot"].data.joint_vel = torch.full((1, 4), 10.0)
+    env.scene["robot"].data.body_lin_vel_w[:, :, 0] = 0.2
+    out = module.wheel_spin_excess(
+        env,
+        command_name="base_velocity",
+        asset_cfg=_wheel_cfg(module),
+        feet_cfg=module.SceneEntityCfg("robot", body_ids=[0, 1, 2, 3]),
+        wheel_radius=0.1,
+        speed_margin=0.1,
+        slip_ratio=0.8,
+    )
+    torch.testing.assert_close(out, torch.tensor([2.0]))
+
+
+def test_stair_anti_exploit_terms_are_command_gated(rewards_module):
+    module = rewards_module
+    env = _env(cmd_xy=(0.0, 0.0), n=1)
+    env.scene["robot"].data.root_lin_vel_b[0, 0] = -0.5
+    env.scene["robot"].data.joint_vel = torch.full((1, 4), -10.0)
+    env.scene["robot"].data.body_lin_vel_w[:, :, 0] = 0.0
+    base = module.opposite_base_velocity(env, command_name="base_velocity")
+    wheel = module.opposite_wheel_velocity(
+        env, command_name="base_velocity", asset_cfg=_wheel_cfg(module)
+    )
+    spin = module.wheel_spin_excess(
+        env,
+        command_name="base_velocity",
+        asset_cfg=_wheel_cfg(module),
+        feet_cfg=module.SceneEntityCfg("robot", body_ids=[0, 1, 2, 3]),
+        wheel_radius=0.1,
+    )
+    torch.testing.assert_close(base, torch.zeros(1))
+    torch.testing.assert_close(wheel, torch.zeros(1))
+    torch.testing.assert_close(spin, torch.zeros(1))
+
+
+def test_velocity_stall_charges_speed_shortfall(rewards_module):
+    module = rewards_module
+    env = _env(cmd_xy=(0.8, 0.0), n=3)
+    env.scene["robot"].data.root_lin_vel_b[:, 0] = torch.tensor([0.0, 0.2, 0.5])
+    out = module.velocity_stall(
+        env,
+        command_name="base_velocity",
+        asset_cfg=module.SceneEntityCfg("robot"),
+        fraction=0.5,
+    )
+    torch.testing.assert_close(out, torch.tensor([0.4, 0.2, 0.0]))
+
+
+def test_velocity_stall_is_disabled_for_zero_command(rewards_module):
+    module = rewards_module
+    env = _env(cmd_xy=(0.0, 0.0), n=1)
+    env.scene["robot"].data.root_lin_vel_b[0, 0] = -0.5
+    out = module.velocity_stall(env, command_name="base_velocity")
+    torch.testing.assert_close(out, torch.zeros(1))
+
+
+def test_capped_air_time_rewards_only_first_contact_and_caps_bonus(rewards_module):
+    module = rewards_module
+    env = _env(cmd_xy=(0.5, 0.0), n=2)
+
+    class _ContactData:
+        last_air_time = torch.tensor([[0.18, 0.20, 0.16, 0.25], [0.30, 0.30, 0.30, 0.30]])
+
+    class _ContactSensor:
+        data = _ContactData()
+
+        def compute_first_contact(self, step_dt):
+            return torch.tensor(
+                [[True, False, True, False], [True, True, True, True]],
+                dtype=torch.bool,
+            )
+
+    env.scene.sensors = {"contact": _ContactSensor()}
+    out = module.feet_air_time_capped(
+        env,
+        command_name="base_velocity",
+        sensor_cfg=module.SceneEntityCfg("contact", body_ids=[0, 1, 2, 3]),
+        threshold=0.15,
+        max_bonus=0.10,
+    )
+    torch.testing.assert_close(out, torch.tensor([0.04, 0.40]))
