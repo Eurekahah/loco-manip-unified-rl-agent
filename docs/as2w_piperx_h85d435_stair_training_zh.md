@@ -547,3 +547,53 @@ y = (0.0, 0.0)
 - H85D435 USD 在加载时会报告 `arm_link6` 视觉引用警告，但物理场景和
   策略可正常运行；
 - 仿真结果不能替代实机楼梯验收。
+
+## 10. 下一 session 交接 Prompt
+
+下面这段可以直接复制给下一个 session。它要求新 session 在本地重新训练、
+估算完成时间，并自行设置一次性唤醒触发器。
+
+```text
+请在本地仓库 D:\nvidia-isaac-sim\loco-manip-unified-rl-agent 继续
+AS2W-PiperX H85D435 盲爬楼梯任务。当前分支是
+codex/blind-wheeled-stair-research，已验证 recipe 和 reset 修正见
+docs/as2w_piperx_h85d435_stair_training_zh.md（已验证基线 324a9af；
+若当前 HEAD 有后续文档提交，以本文件为准）。
+
+不要复用旧的楼梯 checkpoint 作为最终结果。请从新的 Easy warm-up 开始，
+使用完整资产 AS2W_PiperX_HeadMount_H85D435，保持固定机械臂姿态并关闭
+机械臂跟踪奖励。楼梯 reset 必须固定从中心平台出生：
+x=(0.0,0.0), y=(0.0,0.0)。不要修改 H85D435 的碰撞体资产，也不要把
+轮子穿地归因于奖励；上一轮根因是楼梯 reset 继承了大范围平面 reset。
+
+本机训练命令：
+C:\Users\autolab\miniconda3\envs\env_isaac_lab\python.exe `
+  scripts\tools\run_local_training_queue.py `
+  --tasks h85d435_stairs_easy,h85d435_stairs `
+  --num-envs 4096 --seed 42 --milestone 500
+
+Easy 800 iteration 完成后，Main 从 Easy 的最佳 model_799.pt 续训 1200
+iteration。按本机实测 Easy 约 1h43m、Main 约 2h52m，总计约 4h35m。
+启动后读取日志前 20 iteration 的实际平均 iteration time 重新估算完成时刻；
+设置一个一次性 heartbeat/automation，在预计完成前约 10 分钟唤醒自己检查
+训练。如果训练仍未结束，更新唤醒时间并继续等待，不要在已有 Isaac 训练时
+启动第二个实例。
+
+训练完成后必须做固定地形验收：up-mid、up-hard、down-mid、down-hard，
+以及平地 attitude task。楼梯评测使用 eval_fixed_command.py 的
+--stair_metrics，至少 32 envs、600 steps、seed 42、vx=0.3、--no_push；
+同时测试 vx=0 站定和 vx=0.3 平地前进。重点看：
+- 是否出现 bad_orientation_2 / root_height_below_minimum / foot_penetration；
+- 四轮接触比例和最小接触力，确认不是靠前轮支撑或后轮拖地；
+- up-mid/up-hard 的净高度增益和实际位移；
+- penetration_env_fraction 是否为 0；
+- 是否牺牲了零速度站定和平地前进能力。
+
+从 Easy/Main 的候选 checkpoint 中按上楼成功、零/低摔倒、净高度和接触质量
+选择最佳模型。用 export_deploy_policy.py 导出 policy.pt、policy.onnx、
+policy_layout.json，并检查 policy_obs=83、history=10x70、action=16、
+TorchScript/ONNX 一致性。把真实 run 路径、实测耗时、所有评测表、最佳
+checkpoint、导出路径和已知限制更新到上述 recipe 文档，运行相关 pytest
+和 py_compile，只提交本次相关文件，不要回退工作区里无关的旧改动。
+如果训练失败、卡死或评测失败，先查日志和进程并修复；不要只汇报状态。
+```
