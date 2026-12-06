@@ -1,5 +1,10 @@
 # AS2W-PiperX SuperMimic scratch 总报告（2026-12-06）
 
+工程经验与下一步 prompt：
+
+- [成功/失败改动清单](supermimic_scratch_lessons_2026-12-06_zh.md)
+- [下一 Session 5D body command prompt](supermimic_next_session_prompt_2026-12-06_zh.md)
+
 ## 核心结论
 
 已完成不依赖 PPO actor、BC actor、已有 SuperMimic actor、在线 teacher、
