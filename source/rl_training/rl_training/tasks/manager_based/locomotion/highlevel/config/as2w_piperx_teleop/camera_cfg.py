@@ -19,6 +19,8 @@ AS2W_PIPERX_TASK_IDS = (
     "Isaac-AS2W-PiperX-Teleop-History-v0",
     "AS2W-PiperX-HeadMount-Teleop-History-v0",
     "Isaac-AS2W-PiperX-HeadMount-Teleop-History-v0",
+    "AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0",
+    "Isaac-AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0",
 )
 
 # First-pass tail/top mount.  It mirrors the M20 placement intent: just behind

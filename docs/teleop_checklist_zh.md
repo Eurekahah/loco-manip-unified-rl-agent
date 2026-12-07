@@ -306,12 +306,16 @@ AS2W-PiperX 复用与 M20 完全相同的 13 维高层遥操接口（`[vx, vy, w
 |---|---|
 | 普通版任务 ID | `AS2W-PiperX-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
 | HeadMount 任务 ID | `AS2W-PiperX-HeadMount-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
+| H85D435 任务 ID | `AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
 | HeadMount env cfg | `source/rl_training/rl_training/tasks/manager_based/locomotion/highlevel/config/as2w_piperx_headmount_teleop/env_cfg.py` |
+| H85D435 env cfg | `source/rl_training/rl_training/tasks/manager_based/locomotion/highlevel/config/as2w_piperx_headmount_h85d435_teleop/env_cfg.py` |
 | HeadMount 默认低层策略 | `logs/rsl_rl/history_anchor_as2w_piperx_headmount/2026-11-29_22-21-37_headmount_rigid_20k_1460/exported_deploy/policy.pt` |
+| H85D435 默认低层策略 | `logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435/2026-12-01_14-19-30_local_headmount_h85d435_attitude_20k/exported_deploy/policy.pt` |
 | 策略来源 | 该目录 `policy_layout.json` 的 `source_checkpoint = model_19999.pt` |
 | 策略规格 | policy_obs 83 + history 10x70（700）→ action 16（leg 12 + wheel 4 + IK 0） |
 | 普通版覆盖策略 | `RL_TRAINING_LOW_LEVEL_POLICY_AS2W_TELEOP_HISTORY=<abs/path/policy.pt>` |
 | HeadMount 覆盖策略 | `RL_TRAINING_LOW_LEVEL_POLICY_AS2W_HEADMOUNT_TELEOP_HISTORY=<abs/path/policy.pt>` |
+| H85D435 覆盖策略 | `RL_TRAINING_LOW_LEVEL_POLICY_AS2W_H85D435_TELEOP_HISTORY=<abs/path/policy.pt>` |
 
 > 注意：遥操必须使用 `exported_deploy/policy.pt`（含 history encoder 的部署态导出），
 > 不能直接指向训练用的 `model_19999.pt`。当前 `policy.pt` 就是从该 `model_19999.pt`
@@ -331,6 +335,26 @@ conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\tele
 # HeadMount VR 遥操（手柄映射与 M20 相同）
 conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\teleop_m20_piper_vr.py `
   --task AS2W-PiperX-HeadMount-Teleop-History-v0 `
+  --num_envs 1 --camera-view free --fisheye-rig four
+```
+
+### H85D435 专用遥操
+
+H85D435 任务使用完整 `AS2W_PiperX_HeadMount_H85D435` 资产、H85D435 命令几何，
+以及当前最优的平地速度/height/pitch attitude 策略。该策略训练分布为
+`vx=[-1,1]`、`vy=0`、`wz=0`、`height=[0.33,0.45] m`、`pitch=[-0.35,0.35] rad`、
+`roll=0`，因此 H85D435 teleop 对这些命令做了相同限幅；侧移、转向和 roll 键不会产生
+训练分布外的命令。
+
+```powershell
+# H85D435 键盘遥操
+conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\teleop_m20_piper_keyboard.py `
+  --task AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0 `
+  --num_envs 1 --camera-view free --fisheye-rig four
+
+# H85D435 VR 遥操
+conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\teleop_m20_piper_vr.py `
+  --task AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0 `
   --num_envs 1 --camera-view free --fisheye-rig four
 ```
 
@@ -382,6 +406,8 @@ conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\tele
   完整跑通并正常退出。
 - HeadMount：部署态 history 策略导出、13 维动作、四目鱼眼创建、GUI 腕部/全景快照和
   `--headless --max-steps 2` 均已跑通。
+- H85D435：专用 teleop env、H85D435 部署态 attitude 策略、13 维动作和
+  `--headless --max-steps 2` 已跑通。
 
 ### 零指令抖动（2026-11-27 修复）
 
