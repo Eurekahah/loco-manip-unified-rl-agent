@@ -53,8 +53,8 @@ def _make_h85d435_teleop_action_cfg() -> mdp.TeleopLLActionCfg:
     )
     ranges = cfg.low_level_command_ranges
     ranges.lin_vel_x = (-1.0, 1.0)
-    ranges.lin_vel_y = (0.0, 0.0)
-    ranges.ang_vel_z = (0.0, 0.0)
+    ranges.lin_vel_y = (-1.0, 1.0)
+    ranges.ang_vel_z = (-1.0, 1.0)
     ranges.target_height = _PROFILE.base_height_range
     ranges.target_pitch = (-0.35, 0.35)
     ranges.target_roll = (0.0, 0.0)

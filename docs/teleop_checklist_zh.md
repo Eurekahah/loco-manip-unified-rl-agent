@@ -342,9 +342,9 @@ conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\tele
 
 H85D435 任务使用完整 `AS2W_PiperX_HeadMount_H85D435` 资产、H85D435 命令几何，
 以及当前最优的平地速度/height/pitch attitude 策略。该策略训练分布为
-`vx=[-1,1]`、`vy=0`、`wz=0`、`height=[0.33,0.45] m`、`pitch=[-0.35,0.35] rad`、
-`roll=0`，因此 H85D435 teleop 对这些命令做了相同限幅；侧移、转向和 roll 键不会产生
-训练分布外的命令。
+`vx=[-1,1]`、`vy=[-1,1]`、`wz=[-1,1]`、`height=[0.33,0.45] m`、
+`pitch=[-0.35,0.35] rad`、`roll=0`，因此 H85D435 teleop 对这些命令做了相同限幅；
+侧移和转向可用，roll 仍固定为 0。
 
 ```powershell
 # H85D435 键盘遥操
