@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 python_bin="${PYTHON_BIN:-/isaac-sim/python.sh}"
-checkpoint="${CHECKPOINT:-${repo_root}/checkpoints/supermimic_scratch/s2_3d/best_balanced_iter5000.pt}"
+checkpoint="${CHECKPOINT:-${repo_root}/logs/supermimic_scratch/s2_3d/best_balanced_iter5000.pt}"
 output_dir="${OUTPUT_DIR:-${repo_root}/recordings/supermimic_scratch_s2/axes}"
 steps="${STEPS:-500}"
 

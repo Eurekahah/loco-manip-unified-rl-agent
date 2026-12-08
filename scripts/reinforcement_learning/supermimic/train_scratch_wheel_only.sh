@@ -8,7 +8,7 @@ python_bin="${PYTHON_BIN:-/isaac-sim/python.sh}"
 iterations="${ITERATIONS:-20000}"
 seed="${SEED:-42}"
 log_dir="${LOG_DIR:-${repo_root}/logs/supermimic/2026-12-05_scratch_wheel_only_vx}"
-checkpoint_dir="${CHECKPOINT_DIR:-${repo_root}/checkpoints/supermimic_scratch/wheel_only_vx}"
+checkpoint_dir="${CHECKPOINT_DIR:-${repo_root}/logs/supermimic_scratch/wheel_only_vx}"
 
 if [[ -e "${log_dir}/train_log.csv" ]]; then
   echo "Refusing to overwrite existing run: ${log_dir}" >&2

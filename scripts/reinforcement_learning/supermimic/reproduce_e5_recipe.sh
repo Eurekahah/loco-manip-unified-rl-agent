@@ -6,8 +6,8 @@ set -euo pipefail
 # docs/supermimic_recipe_research_2026-12-04_zh.md.
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 python_bin="${PYTHON_BIN:-/isaac-sim/python.sh}"
-e3_checkpoint="${E3_CHECKPOINT:-${repo_root}/checkpoints/supermimic_recipe/e3_iter1200.pt}"
-teacher_checkpoint="${TEACHER_CHECKPOINT:-${repo_root}/checkpoints/remote_attitude_20k/2026-12-01_14-19-30_local_headmount_h85d435_attitude_20k/model_19999.pt}"
+e3_checkpoint="${E3_CHECKPOINT:-${repo_root}/logs/supermimic_recipe/e3_iter1200.pt}"
+teacher_checkpoint="${TEACHER_CHECKPOINT:-${repo_root}/logs/remote_attitude_20k/2026-12-01_14-19-30_local_headmount_h85d435_attitude_20k/model_19999.pt}"
 log_dir="${LOG_DIR:-${repo_root}/logs/supermimic/reproduce_e5_recipe}"
 
 if [[ ! -f "${e3_checkpoint}" ]]; then

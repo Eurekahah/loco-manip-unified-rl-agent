@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 python_bin="${PYTHON_BIN:-/isaac-sim/python.sh}"
-checkpoint="${CHECKPOINT:-${repo_root}/checkpoints/supermimic_scratch/s2_3d/checkpoint_00020000.pt}"
+checkpoint="${CHECKPOINT:-${repo_root}/logs/supermimic_scratch/s2_3d/checkpoint_00020000.pt}"
 actor_key="${ACTOR_KEY:-actor_ema}"
 seed="${SEED:-42}"
 steps="${STEPS:-1000}"
