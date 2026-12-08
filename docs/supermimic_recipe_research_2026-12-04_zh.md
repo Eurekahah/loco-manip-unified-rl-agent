@@ -300,7 +300,7 @@ E3 训练到 1200 iter 后的最终联合评测：
 最佳候选：
 
 ```text
-checkpoints/supermimic_recipe/e3_iter1200.pt
+logs/supermimic_recipe/e3_iter1200.pt
 ```
 
 ### E4：teacher DAgger
@@ -362,7 +362,7 @@ E5 EMA 各档误差：
 进一步改善，同时不需要 teacher 进入 actor loss。最佳部署权重选 EMA。
 
 ```text
-checkpoints/supermimic_recipe/e5_no_dagger_iter1800.pt
+logs/supermimic_recipe/e5_no_dagger_iter1800.pt
 sha256 546bea48fcede1264be7276248c1385101fd34928962300e63d596b663abf454
 ```
 
@@ -439,7 +439,7 @@ docker exec -i isaaclab230-dev /isaac-sim/python.sh \
   scripts/reinforcement_learning/supermimic/eval_command.py \
   --task Supermimic-AS2W-PiperX-H85D435-v0 \
   --headless \
-  --checkpoint checkpoints/supermimic_recipe/e5_no_dagger_iter1800.pt \
+  --checkpoint logs/supermimic_recipe/e5_no_dagger_iter1800.pt \
   --actor_key actor_ema \
   --commands=-1.0,-0.5,0,0.5,1.0,0,0,0,0 \
   --wz_commands=0,0,0,0,0,-1.0,-0.5,0.5,1.0 \

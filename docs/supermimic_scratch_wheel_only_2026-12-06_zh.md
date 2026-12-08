@@ -22,7 +22,7 @@ WM-RL 能否从完全随机初始化学会纯 vx 滚动控制。该实验用于�
 
 ```text
 logs/supermimic/2026-12-05_scratch_wheel_only_vx/
-checkpoints/supermimic_scratch/wheel_only_vx/
+logs/supermimic_scratch/wheel_only_vx/
 scripts/reinforcement_learning/supermimic/train_scratch_wheel_only.sh
 ```
 
@@ -81,8 +81,8 @@ scripts/reinforcement_learning/supermimic/train_scratch_wheel_only.sh
 产物：
 
 ```text
-checkpoints/supermimic_scratch/wheel_only_vx/checkpoint_00010000.pt
-checkpoints/supermimic_scratch/wheel_only_vx/best_iter10000_actor_ema_jit.pt
+logs/supermimic_scratch/wheel_only_vx/checkpoint_00010000.pt
+logs/supermimic_scratch/wheel_only_vx/best_iter10000_actor_ema_jit.pt
 ```
 
 checkpoint SHA-256：

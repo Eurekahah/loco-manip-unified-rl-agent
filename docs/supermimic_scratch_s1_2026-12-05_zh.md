@@ -15,7 +15,7 @@ teacher、WM critic 或 resume checkpoint，SuperMimic-style WM-RL 能否从随�
 |---|---|
 | task | `Supermimic-AS2W-PiperX-Scratch-v0` |
 | 训练日志 | `logs/supermimic/2026-12-05_scratch_s1_vx/` |
-| milestone | `checkpoints/supermimic_scratch/s1_vx/` |
+| milestone | `logs/supermimic_scratch/s1_vx/` |
 | 训练脚本 | `scripts/reinforcement_learning/supermimic/train_scratch_s1_vx.sh` |
 | wheel-only | `scripts/reinforcement_learning/supermimic/train_scratch_wheel_only.sh` |
 | scratch 审计 | `scripts/reinforcement_learning/supermimic/verify_scratch.py` |
@@ -145,8 +145,8 @@ WM 更新、actor 更新和 checkpoint 审计。正式 4096-env S1 已于
 主要产物：
 
 ```text
-checkpoints/supermimic_scratch/s1_vx/checkpoint_00020000.pt
-checkpoints/supermimic_scratch/s1_vx/best_iter20000_actor_ema_jit.pt
+logs/supermimic_scratch/s1_vx/checkpoint_00020000.pt
+logs/supermimic_scratch/s1_vx/best_iter20000_actor_ema_jit.pt
 ```
 
 20k checkpoint SHA-256：

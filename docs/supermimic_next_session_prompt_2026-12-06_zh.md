@@ -27,7 +27,7 @@ docs/supermimic_scratch_s2_3d_2026-12-06_zh.md
 当前最佳 balanced 速度策略：
 
 ```text
-checkpoints/supermimic_scratch/s2_3d/best_balanced_iter5000.pt
+logs/supermimic_scratch/s2_3d/best_balanced_iter5000.pt
 ```
 
 它已经证明三维 `[vx,vy,wz]`、三 seed 20 秒测试全部零摔倒。当前控制的

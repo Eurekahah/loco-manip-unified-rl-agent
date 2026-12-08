@@ -24,7 +24,7 @@ roll = 0 rad
 checkpoint：
 
 ```text
-checkpoints/supermimic_scratch/body5d_strict_highbody/checkpoint_00005000.pt
+logs/supermimic_scratch/body5d_strict_highbody/checkpoint_00005000.pt
 ```
 
 共 53 条命令，seed 42/43/44，每条 1000 steps（20 s）：

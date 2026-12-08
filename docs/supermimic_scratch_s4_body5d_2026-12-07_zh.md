@@ -19,7 +19,7 @@ S2、PPO、BC、teacher 或任何预处理 actor/WM/critic。
 最终部署 checkpoint 是 5k，而不是最后保存的 10k：
 
 ```text
-checkpoints/supermimic_scratch/body5d_strict_highbody/checkpoint_00005000.pt
+logs/supermimic_scratch/body5d_strict_highbody/checkpoint_00005000.pt
 ```
 
 三 evaluator seed、25 条固定命令、每条 1000 steps（20 s）的结果为：
@@ -51,7 +51,7 @@ train: scripts/reinforcement_learning/supermimic/train_scratch_body5d.sh
 eval: scripts/reinforcement_learning/supermimic/eval_scratch_body5d.sh
 record: scripts/reinforcement_learning/supermimic/record_body5d_pose.sh
 logs: logs/supermimic/2026-12-07_scratch_body5d_strict_highbody/
-checkpoints: checkpoints/supermimic_scratch/body5d_strict_highbody/
+checkpoints: logs/supermimic_scratch/body5d_strict_highbody/
 ```
 
 正式训练命令：

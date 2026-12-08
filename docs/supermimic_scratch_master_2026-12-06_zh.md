@@ -24,7 +24,7 @@ pitch `0.00714 rad`。该结果不依赖姿态阶段 warm-start，但最终未�
 失败实验的本地 checkpoint（不纳入代码基线）：
 
 ```text
-checkpoints/supermimic_scratch/body5d_strict_highbody/checkpoint_00005000.pt
+logs/supermimic_scratch/body5d_strict_highbody/checkpoint_00005000.pt
 ```
 
 最终 balanced 结果是 S2 5k checkpoint：三个 eval seed、20 条 fixed
@@ -65,8 +65,8 @@ balanced 5k 在复杂 H85 reset/push 上跑 20 条命令 × 20 秒也全部零�
 最终 checkpoint：
 
 ```text
-checkpoints/supermimic_scratch/s2_3d/best_balanced_iter5000.pt
-checkpoints/supermimic_scratch/s2_3d/best_balanced_iter5000_actor_ema_jit.pt
+logs/supermimic_scratch/s2_3d/best_balanced_iter5000.pt
+logs/supermimic_scratch/s2_3d/best_balanced_iter5000_actor_ema_jit.pt
 ```
 
 详见 [S2 记录](supermimic_scratch_s2_3d_2026-12-06_zh.md)。

@@ -12,7 +12,7 @@ task: Supermimic-AS2W-PiperX-Scratch-3D-v0
 train: scripts/reinforcement_learning/supermimic/train_scratch_s2_3d.sh
 eval: scripts/reinforcement_learning/supermimic/eval_scratch_s2_3d.sh
 logs: logs/supermimic/2026-12-06_scratch_s2_3d/
-checkpoints: checkpoints/supermimic_scratch/s2_3d/
+checkpoints: logs/supermimic_scratch/s2_3d/
 ```
 
 ## 协议
@@ -96,8 +96,8 @@ combined 平均误差为 `vx 0.107 / vy 0.083 / wz 0.149`。5k 时已经明确�
 5k 的 balanced checkpoint，而不是机械选择最后 checkpoint：
 
 ```text
-checkpoints/supermimic_scratch/s2_3d/best_balanced_iter5000.pt
-checkpoints/supermimic_scratch/s2_3d/best_balanced_iter5000_actor_ema_jit.pt
+logs/supermimic_scratch/s2_3d/best_balanced_iter5000.pt
+logs/supermimic_scratch/s2_3d/best_balanced_iter5000_actor_ema_jit.pt
 ```
 
 5k checkpoint SHA-256：

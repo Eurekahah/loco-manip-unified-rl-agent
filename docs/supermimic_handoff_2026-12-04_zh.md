@@ -148,7 +148,7 @@ scripts/reinforcement_learning/supermimic/eval_command.py
 当前最佳是 fixed-command recipe 的 E5 EMA checkpoint：
 
 ```text
-checkpoints/supermimic_recipe/e5_no_dagger_iter1800.pt
+logs/supermimic_recipe/e5_no_dagger_iter1800.pt
 ```
 
 它在三个评测 seed 上平均为 `0.062 m/s / 0.151 rad/s`，9 个命令 500 步评测
@@ -242,7 +242,7 @@ imag_survival
 只生成 BC actor，不进入 SuperMimic：
 
 ```bash
-TEACHER=/workspace/loco-manip-unified-rl-agent/checkpoints/remote_attitude_20k/2026-12-01_14-19-30_local_headmount_h85d435_attitude_20k/model_19999.pt
+TEACHER=/workspace/loco-manip-unified-rl-agent/logs/remote_attitude_20k/2026-12-01_14-19-30_local_headmount_h85d435_attitude_20k/model_19999.pt
 
 docker exec -it isaaclab230-dev /isaac-sim/python.sh \
   scripts/reinforcement_learning/supermimic/train.py \
@@ -273,7 +273,7 @@ logs/supermimic/bc_only_test/bc_metrics.json
 ### 4.4 从 BC actor 开始正式训练
 
 ```bash
-TEACHER=/workspace/loco-manip-unified-rl-agent/checkpoints/remote_attitude_20k/2026-12-01_14-19-30_local_headmount_h85d435_attitude_20k/model_19999.pt
+TEACHER=/workspace/loco-manip-unified-rl-agent/logs/remote_attitude_20k/2026-12-01_14-19-30_local_headmount_h85d435_attitude_20k/model_19999.pt
 BC_ACTOR=logs/supermimic/2026-12-04_waypoint10_bc1024_only_4096env/bc_actor.pt
 
 docker exec -it isaaclab230-dev /isaac-sim/python.sh \

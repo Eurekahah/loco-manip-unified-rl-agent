@@ -194,7 +194,7 @@ PPO；正 vx 时轮动作符号分裂，actor 把动作预算转移到腿，强�
 ### Pure vx，腿轮联合
 
 ```text
-checkpoints/supermimic_scratch/s1_vx/best_iter20000.pt
+logs/supermimic_scratch/s1_vx/best_iter20000.pt
 ```
 
 - 20k iter，4096 envs；
@@ -206,7 +206,7 @@ checkpoints/supermimic_scratch/s1_vx/best_iter20000.pt
 ### Wheel-only pure vx
 
 ```text
-checkpoints/supermimic_scratch/wheel_only_vx/best_iter10000.pt
+logs/supermimic_scratch/wheel_only_vx/best_iter10000.pt
 ```
 
 - 10k iter；
@@ -216,8 +216,8 @@ checkpoints/supermimic_scratch/wheel_only_vx/best_iter10000.pt
 ### 完整三维速度
 
 ```text
-checkpoints/supermimic_scratch/s2_3d/best_balanced_iter5000.pt
-checkpoints/supermimic_scratch/s2_3d/best_balanced_iter5000_actor_ema_jit.pt
+logs/supermimic_scratch/s2_3d/best_balanced_iter5000.pt
+logs/supermimic_scratch/s2_3d/best_balanced_iter5000_actor_ema_jit.pt
 ```
 
 - 5k iter，约 1 h，10.5M env steps；
@@ -228,7 +228,7 @@ checkpoints/supermimic_scratch/s2_3d/best_balanced_iter5000_actor_ema_jit.pt
 ### 严格 scratch Body5D（失败实验留档）
 
 ```text
-checkpoints/supermimic_scratch/body5d_strict_highbody/checkpoint_00005000.pt
+logs/supermimic_scratch/body5d_strict_highbody/checkpoint_00005000.pt
 ```
 
 - 单一随机初始化 run，5k/10k 均通过 scratch 审计；

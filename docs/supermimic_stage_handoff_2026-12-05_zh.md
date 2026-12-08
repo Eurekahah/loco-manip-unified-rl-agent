@@ -13,7 +13,7 @@
 当前最佳 checkpoint 是 E5 EMA：
 
 ```text
-checkpoints/supermimic_recipe/e5_no_dagger_iter1800.pt
+logs/supermimic_recipe/e5_no_dagger_iter1800.pt
 sha256: 546bea48fcede1264be7276248c1385101fd34928962300e63d596b663abf454
 ```
 
@@ -181,9 +181,9 @@ docker exec isaaclab230-dev /isaac-sim/python.sh \
 以下大文件保留在本地，不进入 Git：
 
 ```text
-checkpoints/supermimic_recipe/e3_iter1200.pt
-checkpoints/supermimic_recipe/e5_no_dagger_iter1800.pt
-checkpoints/supermimic_recipe/e6_dagger2_iter1800.pt
+logs/supermimic_recipe/e3_iter1200.pt
+logs/supermimic_recipe/e5_no_dagger_iter1800.pt
+logs/supermimic_recipe/e6_dagger2_iter1800.pt
 
 logs/supermimic/2026-12-04_recipe_e3_bestactor_structuredwm_anchor_specialcmd/
 logs/supermimic/2026-12-04_recipe_e4_teacher_dagger10/
