@@ -1,5 +1,12 @@
 # 下一个 Session Prompt：AS2W-PiperX SuperMimic 5D body command
 
+> 历史状态（2026-12-08）：S4 Body5D 已执行并判定失败。当前任务与实验代码
+> 已移除，仅保留
+> [`S4 失败记录`](supermimic_scratch_s4_body5d_2026-12-07_zh.md) 和
+> [`步态诊断`](supermimic_body5d_velocity_gait_diagnosis_2026-12-07_zh.md)。
+> 下文是原始实施计划，不应在未解决轮地接触、四轮一致性和联合姿态边界前
+> 直接重复。
+
 你在 `/home/zyp/loco-manip-unified-rl-agent` 继续 AS2W-PiperX 的
 SuperMimic scratch 训练。先完整阅读：
 

@@ -17,6 +17,12 @@
 该组合能从随机初始化训练出稳定三维速度控制。它不是单一变量的消融结论；
 改变其中任一项时，应保持其它项不变。
 
+S4 尝试把严格 scratch command 扩到
+`[vx, vy, wz, height, pitch]`。数值评测一度达到设定门槛，但默认姿态
+pure-vx 步态退化为腿辅助滚动，并存在固定 height 偏置和高伸展姿态耦合，
+最终未通过行为验收，因此不作为后续基线。失败过程和原始测量见
+[S4 Body5D 记录](supermimic_scratch_s4_body5d_2026-12-07_zh.md)。
+
 ## 2. 建议保留的最优配置
 
 ### 2.1 直接命令 goal，不使用 waypoint
@@ -140,6 +146,49 @@ S2 5k 与 10k 对比：
 
 所以 10k 的 vx 更准，但最终 balanced 选择 5k。
 
+### 2.7 Body5D 的 imagined pose shaping（失败尝试）
+
+真实任务的 height/pitch reward 权重都是 `0.001`。在 10k 的 scratch 预算内，
+直接沿用该权重时策略主要学速度，height/pitch 基本不动。S4 的严格 scratch
+run 使用：
+
+```text
+wm_body_height_weight=20
+wm_body_pitch_weight=2
+```
+
+作为 imagined rollout shaping，并在 5k 得到以下首轮数值结果：
+
+```text
+height error = 0.0286 m
+pitch error  = 0.0233 rad
+fall rate    = 0
+```
+
+这组权重没有得到最终可用策略，不表示 imagined/real reward 已等价，也不
+应直接作为后续配方。后续若重试，必须单独消融真实任务权重，并加入轮地接触、
+四轮一致性和联合姿态边界约束。
+
+该尝试暴露了以下缺口：
+
+- pitch 统一从 projected gravity 计算，并固定 `asin(-gravity_x)` 符号；
+- history 每帧保留自己的 5D command；
+- 真实与 imagined joint penalty 的 stand-still/default-pose 条件一致；
+- 用纯 height、纯 pitch、组合命令分别选模，不能只看速度总 reward。
+
+扩展 107 命令矩阵又发现：只报绝对误差会掩盖 signed height bias。当前 5k
+策略在所有速度/姿态分组中都有约 `+2.5 cm` 的 height 偏置，height 响应
+增益约 `0.745`。`height=0.45` 与 pitch 极值组合时 `FL_hip/RL_hip` 动作
+接近 saturation，pitch 向零衰减；提高部署 action limit 到 5.0 也没有
+恢复控制权限。因此下一轮姿态补训应增加 height×pitch 联合边界样本，并同时
+记录 bias、增益和关节/力矩余量。
+
+默认姿态 pure-vx 步态还出现了非对称局部最优：负 vx 时四轮动作同向，接近
+PPO；正 vx 时轮动作符号分裂，actor 把动作预算转移到腿，强制腿动作归零后
+正向速度基本消失。`feet_air_time` 权重为 0 并不禁止腿动作，因为 SuperMimic
+直接优化 imagined reward，而该 reward/state 不包含轮地接触。完整诊断见
+[Body5D 速度与步态诊断](supermimic_body5d_velocity_gait_diagnosis_2026-12-07_zh.md)。
+
 ## 3. 已验证的产物
 
 ### Pure vx，腿轮联合
@@ -176,6 +225,21 @@ checkpoints/supermimic_scratch/s2_3d/best_balanced_iter5000_actor_ema_jit.pt
 - 20 命令平均误差 `vx 0.0919 / vy 0.0670 / wz 0.1346`；
 - 复杂 H85 reset/push 下也全部零摔倒。
 
+### 严格 scratch Body5D（失败实验留档）
+
+```text
+checkpoints/supermimic_scratch/body5d_strict_highbody/checkpoint_00005000.pt
+```
+
+- 单一随机初始化 run，5k/10k 均通过 scratch 审计；
+- 5k checkpoint 达到首轮数值门槛，但没有通过最终步态与姿态行为验收；
+- 10k 不优于 5k 的综合平衡；
+- 三 seed、25 命令、每条 20 秒，全部零摔倒；
+- 平均 height `0.0261 m`、pitch `0.00714 rad`；
+- WM 独立 8-step normalized RMSE `0.624`。
+
+该 checkpoint 仅作为本地失败证据保留，不纳入代码基线或推荐模型。
+
 ## 4. 失败或不应重复的改动
 
 | 改动 | 结果 | 结论 |
@@ -190,6 +254,13 @@ checkpoints/supermimic_scratch/s2_3d/best_balanced_iter5000_actor_ema_jit.pt
 | WM 训练中包含 push/外力 | 事件不可从 action/context 预测 | 先删除，后显式建模 |
 | 直接用训练 reward 选 checkpoint | 与真实命令误差不同向 | 必须 fixed-command 评测 |
 | 默认选最后 checkpoint | S2 10k 的 vy/组合控制回退 | 选 balanced checkpoint |
+| Body5D 沿用真实 pose reward 0.001 | 普通 scratch 10k 忽略姿态 | 10k 短预算需 imagined shaping 或更长训练 |
+| 用 posture warm-start 结果替代 scratch 主证据 | 无法满足随机初始化审计 | 作为诊断可，不替代主结果 |
+| 只看总 reward 判断 pose command | 速度与姿态误差可能相互掩盖 | 固定 height/pitch 命令逐项验收 |
+| 只看绝对姿态误差 | 看不出恒定偏高/偏低和正负方向不对称 | 同时记录 signed bias 与响应拟合 |
+| 高高度姿态差就提高 action limit | 3.5/4/5 对照几乎不改善 | 先检查腿/接触/力矩余量与联合姿态可行性 |
+| 没有 feet_air_time 就不会抬腿 | WM 策略仍可把腿动作当推进手段 | 增加腿动作/轮动作一致性和接触约束 |
+| 把 5k 数值门槛当成部署通过 | 正 vx 四轮动作分裂并依赖腿辅助推进 | 必须同时验收轮主导步态、signed bias 和联合姿态边界 |
 
 ## 5. 指标口径
 
