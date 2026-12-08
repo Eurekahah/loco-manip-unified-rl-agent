@@ -83,6 +83,8 @@ python scripts\teleoperation\teleop_m20_piper_keyboard.py `
 | `--width` / `--height` | 1280 / 720 | GUI 初始尺寸；预览窗口按运行时实际主窗口尺寸排布 |
 | `--render-interval` | 4 | 每 4 个物理步渲染一次 |
 | `--max-steps` | 0 | 0 表示一直运行；用于 smoke test 时设小值 |
+| `--debug-vis` | 关闭 | 显示底盘速度箭头，以及 EE 目标/当前位姿坐标轴 |
+| `--debug-vis-ee-target-only` | 关闭 | 只显示 EE 目标/当前位姿坐标轴，并自动开启 debug-vis |
 
 ### 主视口
 

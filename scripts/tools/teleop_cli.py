@@ -37,6 +37,64 @@ def prefer_cpu_for_single_env_teleop(
     return True
 
 
+def add_debug_vis_args(parser) -> None:
+    """Add teleoperation debug-marker options shared by keyboard and VR scripts."""
+    parser.add_argument(
+        "--debug-vis",
+        action="store_true",
+        help=(
+            "显示遥操调试标记：底盘期望/当前速度箭头，以及机械臂末端"
+            "目标位姿和当前位姿坐标轴。"
+            "默认关闭，避免第一人称视角被标记遮挡。"
+        ),
+    )
+    parser.add_argument(
+        "--debug-vis-ee-target-only",
+        action="store_true",
+        help=(
+            "仅显示机械臂末端目标位姿和当前位姿坐标轴，不显示底盘速度箭头；"
+            "该选项会自动开启 debug visualization。"
+        ),
+    )
+
+
+def debug_vis_enabled(args) -> bool:
+    """Return whether any teleoperation debug visualization was requested."""
+    return bool(
+        getattr(args, "debug_vis", False)
+        or getattr(args, "debug_vis_ee_target_only", False)
+    )
+
+
+def apply_debug_vis_args(env_cfg, args) -> bool:
+    """Apply teleoperation debug-marker options to the high-level action term."""
+    actions = getattr(env_cfg, "actions", None)
+    term = getattr(actions, "pre_trained_pick_action", None)
+    if term is None:
+        return False
+
+    enabled = debug_vis_enabled(args)
+    ee_target_only = bool(getattr(args, "debug_vis_ee_target_only", False))
+    term.debug_vis = enabled
+    term.debug_vis_ee_target_only = ee_target_only
+
+    # The action term already renders the EE target. Keep command and low-level
+    # IK markers disabled so a single target does not appear multiple times.
+    commands = getattr(env_cfg, "commands", None)
+    ee_pose = getattr(commands, "ee_pose", None) if commands is not None else None
+    if ee_pose is not None and hasattr(ee_pose, "debug_vis"):
+        ee_pose.debug_vis = False
+    low_level_ee = getattr(term, "low_level_ee_actions", None)
+    if low_level_ee is not None and hasattr(low_level_ee, "debug_vis"):
+        low_level_ee.debug_vis = False
+
+    print(
+        "[Teleop] debug visualization: "
+        f"enabled={enabled} ee_target_only={ee_target_only}"
+    )
+    return True
+
+
 def add_standstill_filter_args(parser) -> None:
     """Add the standstill low-speed filter options shared by teleop scripts.
 
