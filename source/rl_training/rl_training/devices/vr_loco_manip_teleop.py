@@ -807,16 +807,22 @@ class VRLocoManipTeleopCfg(DeviceCfg):
     """Arm rotation delta scale applied to the rotation-vector magnitude."""
 
     arm_rot_axis_map: tuple = (
-        (1, +1.0),  # command[6] = EE roll  <- 手柄局部 pitch（初始猜测，实验后改）
-        (0, -1.0),  # command[7] = EE pitch <- 手柄局部 roll（初始猜测，实验后改）
-        (2, +1.0),  # command[8] = EE yaw   <- 手柄局部 yaw
+        (0, -1.0),  # EE 局部 X（pitch）
+        (2, -1.0),  # EE 局部 Y（yaw）
+        (1, +1.0),  # EE 局部 Z（roll）
     )
     """手柄局部旋转向量 -> EE roll/pitch/yaw 通道映射，每项 (rotvec下标, 符号)。
 
     下标含义：0=绕手柄局部 x 轴，1=绕 y 轴，2=绕 z 轴。
     单轴实验方法：按 B 标定后，每次只做一种纯旋转（俯仰/偏航/滚转），
     看 rotvec_local 哪个分量被激活、末端实际绕哪根轴转，再把 (下标, 符号)
-    填到对应 command 通道。初始值是按位置通道的 (x,y,z)->(y,-x,z) 映射猜的。
+    填到对应 command 通道。旧值曾按位置通道的 (x,y,z)->(y,-x,z) 映射猜测。
+
+    当前取值考虑 ``TeleopLLAction`` 还会执行
+    ``[-command[6], command[7], command[8]]``：三项合并后，手柄原始局部轴
+    到 ``gripper_base`` 局部轴的映射为 ``(x, y, z) -> (x, y, z)``。
+    默认姿态下夹爪局部 +Z 为前向、+X 为横向、+Y 为竖直方向；此前把局部
+    y/z 互换会让手柄 pitch 变成末端的横向摆动。
     """
 
     arm_pos_axis_map: tuple = (
