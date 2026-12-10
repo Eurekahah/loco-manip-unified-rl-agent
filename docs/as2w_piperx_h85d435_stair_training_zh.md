@@ -662,3 +662,278 @@ H85D435-play-v0。不得只看训练奖励；必须保留 root z、四轮接触�
 和 penetration_env_fraction。按固定评测选最佳 checkpoint，再导出
 policy.pt、policy.onnx、policy_layout.json，并更新本文档。
 ```
+
+## 11. 长训练准备（2026-12-08）
+
+### 11.1 现状判断
+
+上一轮 Easy 800 + Main 1200 已证明任务可学，但总 iteration 仍偏少：
+
+- 上楼已经达到固定地形 up-hard `0/32` 摔倒、净升高 `0.724 m`；
+- 真正短板是 down-hard，`model_1199` 为 `11/32` 环境摔倒，且前轮接触占比
+  `0.714`、后轮 `0.638`，前后轮支撑不均；
+- Main 训练前 400 iteration 从课程 0 升到约 6.5，随后长期在 5.8-6.1 波动，
+  说明短训练主要时间花在课程追赶，而不是最高难度精修；
+- 课程此前使用全局 rolling fall rate，下楼失败会拖慢上楼升级；零速环境虽然
+  不应前进，但理论上仍可能靠扰动漂移越过固定 `2.0 m` 升级线。
+
+### 11.2 本轮代码修正
+
+1. 楼梯课程改为按 `flat / pyramid_stairs / pyramid_stairs_inv` 分别统计
+   rolling fall rate。各子地形只用本类摔倒率决定升降，避免 down-hard 阻塞
+   up-hard 课程。训练日志分别输出 `level_flat`、`level_pyramid_stairs`、
+   `level_pyramid_stairs_inv`，并新增各子地形自己的 rolling fall rate。
+2. 只有命令对应的理论距离大于 `min_required_distance` 时才允许升级，防止
+   零速/极低速环境靠扰动漂移升级。
+3. 新增长训练地形把初始课程上限设为 level 4（在 0-4 间随机），避免每次
+   续训都固定从 level 0 重新爬课程。
+4. 长训练继续保留历史编码器约束，不再从 0 重新爬
+   `constraint_coef_schedule`。
+
+### 11.3 单一混合长训练配方
+
+| iteration | 地形 | 命令 | 噪声 | learning rate | 作用 |
+|---:|---|---|---|---:|---|
+| 10500 | 30% flat + 50% up + 20% down | vx 0-1.0 | 0.35 / max 0.55 | `2e-4` | 从 `model_1199` 单一混合长程精修 |
+
+不做下楼专项，也不额外拆分训练阶段。上下楼难度和摔倒率在课程内部独立统计。
+按 reset 修正后实测 `7.5-8.5 s/iter` 估算，纯训练约
+`22-25 h`，加启动和收尾预计 `24-27 h`。每 100 iteration 保存 checkpoint，
+队列每 1000 iteration 输出一次健康状态和 ETA。
+
+启动命令：
+
+```powershell
+C:\Users\autolab\miniconda3\envs\env_isaac_lab\python.exe `
+  scripts\tools\run_local_training_queue.py `
+  --tasks h85d435_stairs_long_mix `
+  --num-envs 4096 --seed 42 --milestone 1000
+```
+
+本次固定从
+`logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_stairs/2026-12-07_00-37-08_local_h85d435_stairs_main_1200/model_1199.pt`
+续训，并重置 iteration 计数；不会覆盖旧 run。
+
+### 11.4 验收与选模
+
+不要按最后 checkpoint 或训练 reward 直接交付。训练结束后至少比较：
+
+```text
+up-mid / up-hard / down-mid / down-hard / H85D435 flat
+vx=0.3 m/s, 32 envs, 600 steps, seed 42, --no_push
+```
+
+优先淘汰以下 checkpoint：
+
+- down-hard 摔倒 env 数高于 `11/32`；
+- up-hard 不再是 `0/32` 或无净升高；
+- 前后轮接触比严重失衡、最小 Fz 接近 `-1000 N`；
+- flat 回归出现终止或明显速度跟踪退化。
+
+当前状态：单一混合长训练任务、runner、队列入口和课程单元测试已准备；任务
+通过 Isaac 配置探针，并完成 32 env、1 iteration 的 Long 续训预检。预检确认
+`model_1199` 可加载、地形可生成、观测/动作布局不变。正式长训练已完成，
+结果见第 12 节。
+
+## 12. 长训练结果与选模（2026-12-10）
+
+### 12.1 训练完成
+
+本次单一混合长训练已完成：
+
+```text
+run:
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_stairs/
+  2026-12-08_23-47-30_local_h85d435_stairs_long_mix_10500
+
+iterations = 10500
+实际耗时   = 23:52:52
+平均耗时   = 7.94 s/iter
+最终模型   = model_10499.pt
+```
+
+最终训练指标：
+
+```text
+mean reward          = 30.92
+mean episode length  = 991.90
+mean terrain level   = 5.51
+level_flat           = 5.99
+level_pyramid_stairs (down) = 3.49
+level_pyramid_stairs_inv (up) = 6.04
+rolling_fall_rate    = 1.74%
+rolling_fall_rate_flat = 0.00%
+rolling_fall_rate_down = 4.25%
+rolling_fall_rate_up   = 2.90%
+```
+
+上下楼课程确实独立推进。上楼在长训练中稳定在约 6.0，下楼在约 5000 iter
+后开始回落，说明继续训练没有自动改善下楼，最终模型不能直接按 iteration 选。
+
+### 12.2 高难地形筛选
+
+固定评测统一为 `vx=0.3 m/s`、32 envs、600 steps、seed 42、`--no_push`。
+
+| checkpoint | up-hard 升高 | up-hard 摔倒 | down-hard 升高 | down-hard 摔倒 | down 最小 Fz |
+|---|---:|---:|---:|---:|---:|
+| baseline model_1199 | 0.710 m | 0/32 | -0.580 m | 12/32 | ~0 N |
+| model_1000 | 0.660 m | 1/32 | -0.690 m | 7/32 | -0.4 N |
+| model_3000 | 0.740 m | 0/32 | -0.720 m | 1/32 | -10.7 N |
+| model_4000 | 0.740 m | 1/32 | -0.730 m | 1/32 | -14.2 N |
+| model_5000 | 0.740 m | 0/32 | -0.700 m | 3/32 | -3.4 N |
+| model_6000 | 0.790 m | 0/32 | -0.700 m | 2/32 | -22.5 N |
+| model_7000 | 0.860 m | 0/32 | -0.690 m | 1/32 | -31.2 N |
+| model_9000 | 0.770 m | 2/32 | -0.730 m | 1/32 | -1.9 N |
+| model_10499 | 0.870 m | 0/32 | -0.730 m | 4/32 | -4.9 N |
+
+`model_7000` 和 `model_10499` 的上楼表现最好，但平地回归分别出现
+`2/32` 和 `2/32` 摔倒。按照固定地形选模标准，这两个 checkpoint 被淘汰。
+
+### 12.3 最终选择
+
+最终选择 `model_3000.pt`，原因是它同时满足：
+
+- up-hard `0/32` 摔倒，净升高 `0.740 m`；
+- down-hard 从 baseline `12/32` 降到 `1/32`；
+- 平地回归 `0/32` 摔倒；
+- 没有把后续 checkpoint 的下楼和平地退化带入交付模型。
+
+完整固定地形对比：
+
+| 地形 | baseline model_1199 | model_3000 | 结论 |
+|---|---|---|---|
+| up-mid | 0/32 摔倒，升高 0.536 m | 0/32 摔倒，升高 0.506 m | 基本持平 |
+| up-hard | 0/32 摔倒，升高 0.710 m | 0/32 摔倒，升高 0.740 m | 略优 |
+| down-mid | 0/32 摔倒，位移 3.54 m | 0/32 摔倒，位移 3.62 m | 略优 |
+| down-hard | 12/32 摔倒，位移 2.73 m | 1/32 摔倒，位移 3.33 m | 显著改善 |
+| flat | 0/32 摔倒，位移 1.66 m | 0/32 摔倒，位移 1.33 m | 无终止 |
+
+### 12.4 部署导出
+
+已从 `model_3000.pt` 导出部署态策略：
+
+```text
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_stairs/
+  2026-12-08_23-47-30_local_h85d435_stairs_long_mix_10500/exported_deploy/
+    policy.pt
+    policy.onnx
+    policy_layout.json
+```
+
+导出校验：
+
+```text
+policy_obs = 83
+history = 10 x 70
+action = 16
+TorchScript vs eager max error = 0
+TorchScript vs rsl_rl act_inference max error = 0
+ONNX vs TorchScript max abs error = 1.431e-06
+ONNX max relative error = 2.617e-07
+dynamic batch 1 and 5 checked
+```
+
+固定地形原始 JSON 和日志位于：
+
+```text
+logs/eval/h85d435_long_20261209/
+```
+
+### 12.5 结论
+
+- 10500 iter 混合长训练显著改善了 down-hard，但最终 checkpoint 不是最佳；
+- `model_3000` 是当前上下楼与平地最均衡的交付模型；
+- `model_7000` 可视为纯楼梯性能候选，但平地回归不可接受，不作为默认交付；
+- 后续长训练必须保留并评测早期 checkpoint，不能按训练 reward 或最后模型自动选择。
+
+## 13. 最佳楼梯地形 Recipe（2026-12-10）
+
+### 13.1 最佳结果
+
+```text
+最佳平衡模型:
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_stairs/
+  2026-12-08_23-47-30_local_h85d435_stairs_long_mix_10500/model_3000.pt
+
+部署模型:
+.../exported_deploy/policy.pt
+.../exported_deploy/policy.onnx
+.../exported_deploy/policy_layout.json
+```
+
+固定地形结果：
+
+```text
+up-mid     : 0/32 摔倒，root z +0.506 m
+up-hard    : 0/32 摔倒，root z +0.740 m
+down-mid   : 0/32 摔倒，root z -0.504 m
+down-hard  : 1/32 摔倒，root z -0.720 m
+flat       : 0/32 摔倒
+```
+
+### 13.2 训练 Recipe
+
+```text
+task = History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-Long-v0
+initial checkpoint = model_1199.pt
+num_envs = 4096
+iterations = 10500
+seed = 42
+terrain = 30% flat + 50% up + 20% down
+up riser = 0.04-0.12 m
+down riser = 0.04-0.10 m
+initial terrain level = random 0-4
+command = vx 0-1.0 m/s, vy = 0, wz = 0
+init_noise_std = 0.35
+max_noise_std = 0.55
+learning_rate = 2e-4
+constraint_coef_schedule = 0.05 -> 0.10 over 10500 iterations
+save_interval = 100
+```
+
+课程必须按 `flat / pyramid_stairs / pyramid_stairs_inv` 分别统计摔倒率，
+不能使用全局摔倒率。训练日志至少保留：
+
+```text
+level_flat
+level_pyramid_stairs
+level_pyramid_stairs_inv
+rolling_fall_rate_flat
+rolling_fall_rate_pyramid_stairs
+rolling_fall_rate_pyramid_stairs_inv
+```
+
+训练命令：
+
+```powershell
+python scripts\tools\run_local_training_queue.py --tasks h85d435_stairs_long_mix --num-envs 4096 --seed 42 --milestone 1000
+```
+
+### 13.3 选模 Recipe
+
+不能直接选 `model_10499.pt`。本次必须按固定地形评测选模：
+
+```text
+vx = 0.3 m/s
+num_envs = 32
+steps = 600
+seed = 42
+--no_push
+```
+
+至少评测 `up-mid / up-hard / down-mid / down-hard / flat`，并比较 root z、
+摔倒数、四轮接触、最小 Fz 和 penetration。最终按以下优先级选择：
+
+1. up-hard 不得有摔倒，且保留有效净升高；
+2. down-hard 摔倒数尽量低，不能明显劣于 `model_1199`；
+3. flat 不得出现摔倒；
+4. 同分时选择四轮支撑更均衡、最小 Fz 更接近 0 的 checkpoint。
+
+本 recipe 下 `model_3000.pt` 是当前最佳平衡点。`model_7000.pt` 上楼更高，
+但 flat 为 `2/32` 摔倒，因此只能作为纯楼梯候选，不作为默认部署模型。
+
+### 13.4 可视化最佳模型
+
+```powershell
+python scripts\reinforcement_learning\rsl_rl\play.py --task History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-play-up-hard-v0 --checkpoint "D:\nvidia-isaac-sim\loco-manip-unified-rl-agent\logs\rsl_rl\history_anchor_as2w_piperx_headmount_h85d435_stairs\2026-12-08_23-47-30_local_h85d435_stairs_long_mix_10500\model_3000.pt" --num_envs 1 --seed 42 --real-time --camera-follow
+```
