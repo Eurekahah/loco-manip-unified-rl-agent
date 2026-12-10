@@ -70,6 +70,7 @@ def main(env_cfg, _agent_cfg=None) -> None:
         num_actions=action_dim,
         num_feet=len(AS2W_PIPERX_PROFILE.body_groups.wheels),
         observation_mode=str(saved_state_layout.get("observation_mode", "full")),
+        reward_aux_dim=int(saved_state_layout.get("reward_aux_dim", 0)),
     )
     context_layout = ContextLayout(sim_dim=privileged_dim)
     history_length = int(actor_layout.get("history_length", config.get("history_length", 10)))
@@ -120,6 +121,7 @@ def main(env_cfg, _agent_cfg=None) -> None:
         step_dt=adapter.step_dt,
         joint_pos_mask=wheel_pos_mask,
         activation=str(config.get("wm_activation", "silu")),
+        reward_aux_dim=state_layout.reward_aux_dim,
     ).to(adapter.device)
     world_model.load_state_dict(checkpoint["world_model"])
     world_model.eval()

@@ -90,6 +90,7 @@ class WorldModel(nn.Module):
         step_dt: float = 0.02,
         joint_pos_mask: torch.Tensor | None = None,
         activation: str = "silu",
+        reward_aux_dim: int = 0,
     ):
         super().__init__()
         self.state_dim = state_dim
@@ -97,6 +98,7 @@ class WorldModel(nn.Module):
         self.context_dim = context_dim
         self.structured = bool(structured)
         self.step_dt = float(step_dt)
+        self.reward_aux_dim = int(reward_aux_dim)
         self.state_norm = RunningNorm(state_dim)
         self.action_norm = RunningNorm(action_dim)
         self.context_norm = RunningNorm(context_dim)
@@ -134,7 +136,8 @@ class WorldModel(nn.Module):
         joint_pos = state[..., 9 : 9 + num_joints]
         joint_vel = state[..., 9 + num_joints : 9 + 2 * num_joints]
         body_height = state[..., 9 + 2 * num_joints : 10 + 2 * num_joints]
-        return lin_vel, ang_vel, gravity, joint_pos, joint_vel, body_height
+        reward_aux = state[..., 10 + 2 * num_joints :]
+        return lin_vel, ang_vel, gravity, joint_pos, joint_vel, body_height, reward_aux
 
     def _semi_implicit_drift(
         self,
@@ -144,7 +147,7 @@ class WorldModel(nn.Module):
         next_joint_vel: torch.Tensor,
     ) -> torch.Tensor:
         """Zero-correction state implied by trapezoidal position integration."""
-        lin_vel, ang_vel, gravity, joint_pos, joint_vel, body_height = self._split_state(state)
+        lin_vel, ang_vel, gravity, joint_pos, joint_vel, body_height, reward_aux = self._split_state(state)
         dt = self.step_dt
         old_weight = 0.375
         new_weight = 0.625
@@ -166,22 +169,22 @@ class WorldModel(nn.Module):
         next_height = body_height + dt * (
             old_weight * lin_vel[..., 2:3] + new_weight * next_lin_vel[..., 2:3]
         )
-        return torch.cat(
-            [
-                lin_vel,
-                ang_vel,
-                next_gravity,
-                next_joint_pos,
-                joint_vel,
-                next_height,
-            ],
-            dim=-1,
-        )
+        parts = [
+            lin_vel,
+            ang_vel,
+            next_gravity,
+            next_joint_pos,
+            joint_vel,
+            next_height,
+        ]
+        if self.reward_aux_dim > 0:
+            parts.append(reward_aux)
+        return torch.cat(parts, dim=-1)
 
     def _target_delta(self, state: torch.Tensor, next_state: torch.Tensor) -> torch.Tensor:
         if not self.structured:
             return next_state - state
-        next_lin_vel, next_ang_vel, _, _, next_joint_vel, _ = self._split_state(next_state)
+        next_lin_vel, next_ang_vel, _, _, next_joint_vel, _, _ = self._split_state(next_state)
         drift = self._semi_implicit_drift(
             state,
             next_lin_vel,
@@ -219,10 +222,12 @@ class WorldModel(nn.Module):
         delta = self.predict_delta(state, action, context, prev_action)
         if not self.structured:
             return state + delta
-        lin_vel, ang_vel, _, _, joint_vel, _ = self._split_state(state)
+        lin_vel, ang_vel, _, _, joint_vel, _, _ = self._split_state(state)
         next_lin_vel = lin_vel + delta[..., 0:3]
         next_ang_vel = ang_vel + delta[..., 3:6]
-        next_joint_vel = joint_vel + delta[..., 9 + self.joint_pos_mask.numel() : -1]
+        joint_vel_start = 9 + self.joint_pos_mask.numel()
+        joint_vel_stop = joint_vel_start + self.joint_pos_mask.numel()
+        next_joint_vel = joint_vel + delta[..., joint_vel_start:joint_vel_stop]
         drift = self._semi_implicit_drift(
             state,
             next_lin_vel,

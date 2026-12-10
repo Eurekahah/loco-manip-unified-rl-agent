@@ -68,6 +68,7 @@ import argparse
 import json
 import os
 import sys
+import time
 
 from isaaclab.app import AppLauncher
 
@@ -95,6 +96,12 @@ parser.add_argument(
     help="每档命令记录的 control step 数；默认 1100 ≥ max_episode_length(1000)，保证每个 env 至少跑完 1 个回合",
 )
 parser.add_argument("--warmup", type=int, default=100, help="每档命令开始时丢弃的步数（重填 history / 过度瞬态）")
+parser.add_argument(
+    "--real_time",
+    action="store_true",
+    default=False,
+    help="按仿真 step_dt 限制回放速度；本地 WebRTC 可视化时建议启用",
+)
 parser.add_argument(
     "--no_push",
     action="store_true",
@@ -139,6 +146,9 @@ from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlVecEnvWrapper  # noq
 from rsl_rl.runners import OnPolicyRunnerHis  # noqa: E402
 
 import rl_training.tasks  # noqa: F401,E402
+from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_piperx_headmount.profile import (  # noqa: E402
+    AS2W_PIPERX_PROFILE,
+)
 
 
 def parse_commands(spec: str) -> list[tuple[float, float, float]]:
@@ -191,7 +201,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     cmd_cfg.rel_standing_envs = 0.0
     cmd_cfg.rel_heading_envs = 0.0
     cmd_cfg.debug_vis = False
-    env_cfg.observations.policy.enable_corruption = False
+    for group_name in vars(env_cfg.observations):
+        if group_name.startswith("_"):
+            continue
+        group_cfg = getattr(env_cfg.observations, group_name)
+        if hasattr(group_cfg, "enable_corruption"):
+            group_cfg.enable_corruption = False
     low_speed_filter_applied = any(
         _configure_low_speed_filter(getattr(env_cfg.actions, name, None), bool(args_cli.low_speed_filter))
         for name in ("joint_pos", "joint_vel")
@@ -232,6 +247,31 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     term_names = list(unwrapped.termination_manager.active_terms)
     print(f"[INFO] 终止项：{term_names}")
 
+    contact_sensor = unwrapped.scene["contact_forces"]
+    wheel_body_ids, wheel_body_names = contact_sensor.find_bodies(
+        AS2W_PIPERX_PROFILE.body_groups.wheel_regex,
+        preserve_order=True,
+    )
+    wheel_action_indices: list[int] = []
+    action_offset = 0
+    for term_name in unwrapped.action_manager.active_terms:
+        action_term = unwrapped.action_manager.get_term(term_name)
+        if term_name == "joint_vel":
+            wheel_action_indices = list(range(action_offset, action_offset + action_term.action_dim))
+        action_offset += action_term.action_dim
+    leg_action_indices = [
+        index for index in range(env.num_actions) if index not in set(wheel_action_indices)
+    ]
+    if len(wheel_action_indices) != len(wheel_body_ids):
+        raise RuntimeError(
+            "Wheel action and contact dimensions differ: "
+            f"actions={wheel_action_indices}, contacts={wheel_body_names}"
+        )
+    print(
+        f"[INFO] wheel bodies={wheel_body_names} "
+        f"leg action ids={leg_action_indices} wheel action ids={wheel_action_indices}"
+    )
+
     commands = parse_commands(args_cli.commands)
     obs = env.get_observations()
     rows: list[dict] = []
@@ -269,27 +309,52 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         err_yaw_sum = torch.zeros(n_envs, device=device)
         ep_returns: list[float] = []
         ep_lengths: list[float] = []
+        steps_vx: list[torch.Tensor] = []
+        steps_vy: list[torch.Tensor] = []
+        steps_wz: list[torch.Tensor] = []
         steps_xy: list[torch.Tensor] = []
         steps_yaw: list[torch.Tensor] = []
+        steps_reward: list[torch.Tensor] = []
+        steps_leg_abs: list[torch.Tensor] = []
+        steps_leg_std: list[torch.Tensor] = []
+        steps_wheel_abs: list[torch.Tensor] = []
+        steps_wheel_std: list[torch.Tensor] = []
+        steps_wheel_contacts: list[torch.Tensor] = []
         term_counts = {name: 0 for name in term_names}
         start_xy = robot.data.root_pos_w[:, :2].clone()
         start_heading = robot.data.heading_w.clone()
 
         for _ in range(args_cli.steps):
+            step_started = time.perf_counter()
             # 误差用"动作施加前"的状态算，避免把 done env 的 reset 状态算进来
             lin_vel = robot.data.root_lin_vel_b[:, :2]
             ang_vel_z = robot.data.root_ang_vel_b[:, 2]
             err_xy = torch.norm(cmd_t[:, :2] - lin_vel, dim=-1)
             err_yaw = torch.abs(cmd_t[:, 2] - ang_vel_z)
+            actions = policy(obs)
+            leg_actions = actions[:, leg_action_indices]
+            wheel_actions = actions[:, wheel_action_indices]
             term.vel_command_b[:] = cmd_t
             with torch.inference_mode():
-                obs, rew, dones, _ = env.step(policy(obs))
+                obs, rew, dones, _ = env.step(actions)
+            wheel_forces = contact_sensor.data.net_forces_w_history[
+                :, :, wheel_body_ids, :
+            ].norm(dim=-1).max(dim=1)[0]
             ret += rew
             ep_len += 1.0
             err_xy_sum += err_xy
             err_yaw_sum += err_yaw
+            steps_vx.append((cmd_t[:, 0] - lin_vel[:, 0]).abs().mean())
+            steps_vy.append((cmd_t[:, 1] - lin_vel[:, 1]).abs().mean())
+            steps_wz.append(err_yaw.mean())
             steps_xy.append(err_xy.mean().detach())
             steps_yaw.append(err_yaw.mean().detach())
+            steps_reward.append(rew.mean())
+            steps_leg_abs.append(leg_actions.abs().mean(dim=-1).mean())
+            steps_leg_std.append(leg_actions.std(dim=-1).mean())
+            steps_wheel_abs.append(wheel_actions.abs().mean(dim=-1).mean())
+            steps_wheel_std.append(wheel_actions.std(dim=-1).mean())
+            steps_wheel_contacts.append((wheel_forces > 1.0).sum(dim=-1).float().mean())
 
             done = dones.bool()
             if done.any():
@@ -302,6 +367,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
                 ep_len[done] = 0.0
                 err_xy_sum[done] = 0.0
                 err_yaw_sum[done] = 0.0
+            if args_cli.real_time:
+                sleep_time = dt - (time.perf_counter() - step_started)
+                if sleep_time > 0:
+                    time.sleep(sleep_time)
 
         n_ep = len(ep_returns)
         disp_xy = float(torch.norm(robot.data.root_pos_w[:, :2] - start_xy, dim=1).mean())
@@ -317,8 +386,17 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             "return_per_s": (
                 float(sum(ep_returns) / n_ep) / (float(sum(ep_lengths) / n_ep) * dt) if n_ep else None
             ),
+            "mean_step_reward": float(torch.stack(steps_reward).mean()),
+            "err_vel_vx": float(torch.stack(steps_vx).mean()),
+            "err_vel_vy": float(torch.stack(steps_vy).mean()),
+            "err_vel_wz": float(torch.stack(steps_wz).mean()),
             "err_vel_xy": float(torch.stack(steps_xy).mean()),
             "err_vel_yaw": float(torch.stack(steps_yaw).mean()),
+            "leg_action_abs": float(torch.stack(steps_leg_abs).mean()),
+            "leg_action_std": float(torch.stack(steps_leg_std).mean()),
+            "wheel_action_abs": float(torch.stack(steps_wheel_abs).mean()),
+            "wheel_action_std": float(torch.stack(steps_wheel_std).mean()),
+            "wheel_contact_count": float(torch.stack(steps_wheel_contacts).mean()),
             "disp_xy": disp_xy,
             "disp_yaw": disp_yaw,
             "termination_rate": {k: (v / n_ep if n_ep else None) for k, v in term_counts.items()},
@@ -328,7 +406,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         print(
             f"[RESULT] cmd=({cmd[0]:+.2f},{cmd[1]:+.2f},{cmd[2]:+.2f})  "
             f"episodes={n_ep}  ep_return={_fmt(row['ep_return'])}  ep_len={_fmt(row['ep_length'], '.1f')}  "
-            f"err_xy={row['err_vel_xy']:.4f}  err_yaw={row['err_vel_yaw']:.4f}  "
+            f"reward/step={row['mean_step_reward']:.4f}  "
+            f"err_vx/vy/wz={row['err_vel_vx']:.4f}/{row['err_vel_vy']:.4f}/{row['err_vel_wz']:.4f}  "
+            f"action_abs leg/wheel={row['leg_action_abs']:.4f}/{row['wheel_action_abs']:.4f}  "
+            f"wheel_contacts={row['wheel_contact_count']:.4f}  "
             f"disp_xy={row['disp_xy']:.3f}m  disp_yaw={row['disp_yaw']:.3f}rad  "
             f"摔倒={sum(term_counts.get(k, 0) for k in ('bad_orientation_2', 'root_height_below_minimum')) / max(n_ep, 1):.4f}"
         )

@@ -46,17 +46,15 @@ from isaaclab.app import AppLauncher
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 import cli_args  # noqa: E402
 
-LEG_NAMES = ["fl", "fr", "hl", "hr"]
-JOINT_TYPES = ["hipx", "hipy", "knee"]
+LEG_NAMES = ["FL", "FR", "RL", "RR"]
+JOINT_TYPES = ["hip", "thigh", "calf"]
 
 # 本机型的镜像关系（DEF-027 §2 有三重证据）：
 #   对角对（绕 z 轴 180°）：hipx/hipy/knee 全部取负
 #   左右对：hipx 取负、hipy/knee 不变
 MIRROR_PAIRS = [
-    ("fl", "hr", {"hipx": -1.0, "hipy": -1.0, "knee": -1.0}),
-    ("fr", "hl", {"hipx": -1.0, "hipy": -1.0, "knee": -1.0}),
-    ("fl", "fr", {"hipx": -1.0, "hipy": 1.0, "knee": 1.0}),
-    ("hl", "hr", {"hipx": -1.0, "hipy": 1.0, "knee": 1.0}),
+    ("FL", "FR", {"hip": -1.0, "thigh": 1.0, "calf": 1.0}),
+    ("RL", "RR", {"hip": -1.0, "thigh": 1.0, "calf": 1.0}),
 ]
 
 DEFAULT_COMMANDS = "1.0,0,0;0,0,0"
@@ -162,38 +160,42 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     joint_ids: dict[str, list[int]] = {}
     for leg in LEG_NAMES:
         for jt in JOINT_TYPES:
-            ids, names = robot.find_joints(f"{leg}_{jt}_joint")
+            ids, names = robot.find_joints(f"{leg}_{jt}")
             if len(ids) != 1:
-                raise RuntimeError(f"找不到唯一关节 {leg}_{jt}_joint（匹配到 {names}）")
+                raise RuntimeError(f"找不到唯一关节 {leg}_{jt}（匹配到 {names}）")
             joint_ids[f"{leg}_{jt}"] = ids[0]
     # 逐条解析（`find_bodies` 返回的是**按 articulation 顺序**排的，不是传入顺序，
     # 所以不能一次传 4 个名字再按下标对应；必须一条一条解析）
     foot_ids: list[int] = []
     foot_names: list[str] = []
     for leg in LEG_NAMES:
-        ids, names = robot.find_bodies(f"{leg}_wheel")
-        if len(ids) != 1:  # 兜底：有些资产把轮 body 命名成 fl_wheel_link 之类
-            ids, names = robot.find_bodies(f"^{leg}_wheel")
+        ids, names = robot.find_bodies(f"{leg}_foot")
         if len(ids) != 1:
-            ids, names = robot.find_bodies(f"{leg}.*wheel")
-        if len(ids) != 1:
-            raise RuntimeError(f"找不到唯一轮 body {leg}_wheel（匹配到 {names}）")
+            raise RuntimeError(f"找不到唯一轮 body {leg}_foot（匹配到 {names}）")
         foot_ids.append(ids[0])
         foot_names.append(names[0])
     print(f"[INFO] 轮 body：{foot_names}")
 
     idx_all = torch.tensor([joint_ids[f"{leg}_{jt}"] for leg in LEG_NAMES for jt in JOINT_TYPES], device=device)
-    # idx_all 的列序 = [fl_hipx, fl_hipy, fl_knee, fr_*, hl_*, hr_*] ⇒ 列号 = leg_idx*3 + type_idx
+    # idx_all 的列序 = [FL_hip, FL_thigh, FL_calf, FR_* ...]。
 
     commands = parse_commands(args_cli.commands)
     obs = env.get_observations()
     rows: list[dict] = []
 
-    def step_with(actions_cmd: tuple[float, float, float], obs):
+    def step_with(
+        actions_cmd: tuple[float, float, float],
+        obs,
+        *,
+        collect_action: bool = False,
+    ):
         cmd_t = torch.tensor(actions_cmd, device=device, dtype=torch.float32).repeat(n_envs, 1)
         term.vel_command_b[:] = cmd_t
         with torch.inference_mode():
-            new_obs, _, _, _ = env.step(policy(obs))
+            actions = policy(obs)
+            new_obs, _, _, _ = env.step(actions)
+        if collect_action:
+            return new_obs, actions
         return new_obs
 
     def force_episode_boundary(actions_cmd: tuple[float, float, float], obs):
@@ -217,6 +219,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         mirror_acc = {f"{a}~{b}": torch.zeros(3, device=device, dtype=torch.float64)
                       for a, b, _ in MIRROR_PAIRS}
         foot_acc = torch.zeros(4, 2, device=device, dtype=torch.float64)
+        leg_action_abs = torch.zeros(1, device=device, dtype=torch.float64)
+        leg_action_std_acc = torch.zeros(1, device=device, dtype=torch.float64)
+        wheel_action_abs = torch.zeros(1, device=device, dtype=torch.float64)
+        wheel_action_std_acc = torch.zeros(1, device=device, dtype=torch.float64)
         n = 0
         for _ in range(args_cli.steps):
             q = robot.data.joint_pos[:, idx_all].double()          # (N, 12)
@@ -239,11 +245,21 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
                     ib = LEG_NAMES.index(b) * 3 + k
                     diff[k] = ((q[:, ia] - signs[jt] * q[:, ib]) ** 2).mean()
                 mirror_acc[f"{a}~{b}"] += diff
-            obs = step_with(cmd, obs)
+            obs, actions = step_with(cmd, obs, collect_action=True)
+            leg_actions = actions[:, :12].double()
+            wheel_actions = actions[:, 12:16].double()
+            leg_action_abs += leg_actions.abs().mean()
+            leg_action_std_acc += leg_actions.std(dim=-1).mean()
+            wheel_action_abs += wheel_actions.abs().mean()
+            wheel_action_std_acc += wheel_actions.std(dim=-1).mean()
 
         joint_mean = (joint_acc / n).cpu().numpy()
         mirror_mse = {k: (v / n).cpu().numpy() for k, v in mirror_acc.items()}
         foot_mean = (foot_acc / n).cpu().numpy()
+        leg_abs = float(leg_action_abs / n)
+        leg_std = float(leg_action_std_acc / n)
+        wheel_abs = float(wheel_action_abs / n)
+        wheel_std = float(wheel_action_std_acc / n)
 
         row = {
             "label": label,
@@ -268,6 +284,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             # 轮距（同侧前后、左右）
             "stance_width_front": float(foot_mean[0, 1] - foot_mean[1, 1]),
             "stance_width_hind": float(foot_mean[2, 1] - foot_mean[3, 1]),
+            "leg_action_abs": leg_abs,
+            "leg_action_std": leg_std,
+            "wheel_action_abs": wheel_abs,
+            "wheel_action_std": wheel_std,
         }
         rows.append(row)
 
@@ -284,16 +304,25 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         print(f"\n左右不对称度：前 `y_fl+y_fr` = {row['lateral_asymmetry']['front_fl_plus_fr']:+.4f} m，"
               f"后 `y_hl+y_hr` = {row['lateral_asymmetry']['hind_hl_plus_hr']:+.4f} m；"
               f"轮距 前 {row['stance_width_front']:+.3f} / 后 {row['stance_width_hind']:+.3f} m")
+        print(
+            f"动作幅值：leg abs={leg_abs:.3f} std={leg_std:.3f}；"
+            f"wheel abs={wheel_abs:.3f} std={wheel_std:.3f}"
+        )
 
     print("\n### 汇总（镜像误差 RMS，rad；越小越对称）")
-    print("\n| checkpoint | 命令 | fl~hr | fr~hl | fl~fr | hl~hr | 前不对称 | 后不对称 |")
-    print("|---|---|---|---|---|---|---|---|")
+    mirror_names = list(rows[0]["mirror_rms"]) if rows else []
+    print(
+        "\n| checkpoint | 命令 | "
+        + " | ".join(mirror_names)
+        + " | 前不对称 | 后不对称 |"
+    )
+    print("|---" * (len(mirror_names) + 4) + "|")
     for r in rows:
         c = r["command"]
         m = r["mirror_rms"]
         print(f"| {r['label']} | ({c['vx']:+.2f},{c['vy']:+.2f},{c['wz']:+.2f}) | "
-              f"{np.mean(m['fl~hr']):.4f} | {np.mean(m['fr~hl']):.4f} | "
-              f"{np.mean(m['fl~fr']):.4f} | {np.mean(m['hl~hr']):.4f} | "
+              + " | ".join(f"{np.mean(m[name]):.4f}" for name in mirror_names)
+              + " | "
               f"{r['lateral_asymmetry']['front_fl_plus_fr']:+.4f} | "
               f"{r['lateral_asymmetry']['hind_hl_plus_hr']:+.4f} |")
 

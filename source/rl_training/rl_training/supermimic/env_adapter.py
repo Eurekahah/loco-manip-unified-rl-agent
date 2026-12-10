@@ -64,6 +64,24 @@ class AS2WPiperXAdapter:
         ]
         body_ids, _ = self.robot.find_bodies([wheel_body_regex], preserve_order=True)
         self.wheel_body_ids = torch.as_tensor(body_ids, device=self.device, dtype=torch.long)
+        self._contact_sensor = self.env.scene.sensors.get("contact_forces")
+        self._wheel_contact_ids: list[int] | None = None
+        self._nonwheel_contact_ids: list[int] | None = None
+        self._base_contact_ids: list[int] | None = None
+        if self._contact_sensor is not None:
+            contact_names = list(self._contact_sensor.body_names)
+            wheel_names = [
+                self.robot.body_names[int(body_id)] for body_id in self.wheel_body_ids
+            ]
+            wheel_name_set = set(wheel_names)
+            self._wheel_contact_ids = [contact_names.index(name) for name in wheel_names]
+            self._nonwheel_contact_ids = [
+                index for index, name in enumerate(contact_names) if name not in wheel_name_set
+            ]
+            base_name = "base_link"
+            self._base_contact_ids = (
+                [contact_names.index(base_name)] if base_name in contact_names else []
+            )
         if leg_joint_names is None:
             self.leg_joint_ids = [
                 index
@@ -122,6 +140,28 @@ class AS2WPiperXAdapter:
             body_height = data.root_pos_w[:, 2] - wheel_z + self.wheel_radius
         else:
             body_height = data.root_pos_w[:, 2]
+        reward_aux = None
+        if self.state_layout.reward_aux_dim > 0:
+            if self._contact_sensor is None or self._wheel_contact_ids is None:
+                raise RuntimeError(
+                    "PPO-aligned reward requires the 'contact_forces' sensor"
+                )
+            leg_torque = data.applied_torque[:, self.leg_joint_ids]
+            forces = self._contact_sensor.data.net_forces_w.norm(dim=-1)
+            wheel_force = forces[:, self._wheel_contact_ids]
+            nonwheel_count = (
+                (forces[:, self._nonwheel_contact_ids] > 1.0).sum(dim=-1, keepdim=True)
+                if self._nonwheel_contact_ids
+                else torch.zeros(self.num_envs, 1, device=self.device)
+            )
+            base_count = (
+                (forces[:, self._base_contact_ids] > 1.0).sum(dim=-1, keepdim=True)
+                if self._base_contact_ids
+                else torch.zeros(self.num_envs, 1, device=self.device)
+            )
+            reward_aux = torch.cat(
+                [leg_torque, wheel_force, nonwheel_count, base_count], dim=-1
+            )
         return self.state_layout.pack(
             data.root_lin_vel_b,
             data.root_ang_vel_b,
@@ -129,6 +169,7 @@ class AS2WPiperXAdapter:
             joint_pos,
             joint_vel,
             body_height.unsqueeze(-1),
+            reward_aux=reward_aux,
         )
 
     def context(self, obs: Any) -> torch.Tensor:

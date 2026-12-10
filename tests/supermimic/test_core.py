@@ -15,7 +15,12 @@ sys.path.insert(0, str(ROOT / "source" / "rl_training" / "rl_training"))
 
 from supermimic.buffer import ReplayBuffer  # noqa: E402
 from supermimic.models import Critic, HistoryActor, WorldModel  # noqa: E402
-from supermimic.rewards import RewardWeights, termination_prob, velocity_reward  # noqa: E402
+from supermimic.rewards import (  # noqa: E402
+    RewardWeights,
+    termination_prob,
+    velocity_reward,
+    velocity_reward_components,
+)
 from supermimic.trainer import (  # noqa: E402
     SupermimicTrainer,
     TrainConfig,
@@ -23,6 +28,7 @@ from supermimic.trainer import (  # noqa: E402
     scratch_contract_errors,
 )
 from supermimic.state import (  # noqa: E402
+    REWARD_AUX_DIM,
     ContextLayout,
     StateLayout,
     command_goal_trajectory,
@@ -738,6 +744,67 @@ def test_reward_and_termination_are_finite():
     assert prob.shape == (4,)
     assert torch.isfinite(prob).all()
     assert ((prob >= 0.0) & (prob <= 1.0)).all()
+
+
+def test_ppo_aligned_reward_and_aux_world_model():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        observation_mode="compact_motion",
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    context_layout = _context_layout()
+    state = torch.zeros(2, layout.state_dim)
+    next_state = torch.zeros(2, layout.state_dim)
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    next_state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    state[:, layout.body_height] = 0.4466
+    next_state[:, layout.body_height] = 0.4466
+    aux = torch.tensor(
+        [
+            [0.0] * 12 + [80.0] * 4 + [0.0, 0.0],
+            [0.0] * 12 + [130.0] * 4 + [1.0, 0.0],
+        ]
+    )
+    state[:, layout.reward_aux] = aux
+    next_state[:, layout.reward_aux] = aux
+    context = torch.zeros(2, context_layout.context_dim)
+    context[:, context_layout.body_pose] = torch.tensor(
+        [[0.4466, 0.0, 0.0], [0.4466, 0.0, 0.0]]
+    )
+    action = torch.zeros(2, NUM_ACTIONS)
+
+    components = velocity_reward_components(
+        state,
+        next_state,
+        action,
+        action,
+        context,
+        layout,
+        context_layout,
+        RewardWeights(),
+        ppo_aligned=True,
+        wheel_ids=WHEELS,
+        leg_ids=list(range(12)),
+    )
+    assert "track_lin_vel_xy_exp" in components
+    assert "joint_torques_l2" in components
+    assert "undesired_contacts" in components
+    assert "contact_forces" in components
+    assert all(torch.isfinite(value).all() for value in components.values())
+
+    model = WorldModel(
+        state_dim=layout.state_dim,
+        action_dim=NUM_ACTIONS,
+        context_dim=context_layout.context_dim,
+        hidden=(16,),
+        structured=True,
+        joint_pos_mask=torch.ones(NUM_JOINTS),
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    prediction = model(state, action, context, action)
+    assert prediction.shape == state.shape
+    prediction.sum().backward()
 
 
 def test_termination_gradient_is_finite_at_upright():

@@ -38,15 +38,30 @@ from .state import (
 from .teacher import PPOHistoryTeacher
 
 _REWARD_COMPONENT_NAMES = (
+    "is_terminated",
     "track_lin_vel_xy_exp",
     "track_ang_vel_z_exp",
     "upward",
+    "feet_contact_without_cmd",
     "body_height_tracking",
+    "body_pitch_tracking",
+    "body_roll_tracking",
     "stand_still_vel",
     "stand_still_wheel_vel",
+    "hip_joint_pos_penalty",
+    "thigh_joint_pos_penalty",
+    "calf_joint_pos_penalty",
+    "joint_mirror",
     "joint_pos",
     "action_rate_l2",
+    "joint_torques_l2",
     "joint_acc_l2",
+    "joint_acc_wheel_l2",
+    "joint_power",
+    "joint_pos_limits",
+    "undesired_contacts",
+    "undesired_base_link_contacts",
+    "contact_forces",
 )
 
 
@@ -94,6 +109,8 @@ class TrainConfig:
     wheel_action_noise: float | None = None
     hold_legs: bool = False
     action_limit: float = 3.0
+    ppo_reward_alignment: bool = False
+    include_body_pose_tracking: bool = True
     critic_epochs: int = 5
     critic_minibatches: int = 4
     warmup_steps: int = 64
@@ -104,6 +121,7 @@ class TrainConfig:
     actor_grad_clip_value: float = 0.1
     seed: int = 0
     lr_schedule_iterations: int | None = None
+    lr_schedule: str = "cosine"
     checkpoint_iterations: tuple[int, ...] = (5000, 10000, 20000)
     checkpoint_dir: str | None = None
     require_scratch: bool = False
@@ -239,6 +257,7 @@ class SupermimicTrainer:
             step_dt=self.step_dt,
             joint_pos_mask=wheel_pos_mask,
             activation=config.wm_activation,
+            reward_aux_dim=state_layout.reward_aux_dim,
         ).to(self.device)
         self.critic = Critic(state_layout.state_dim + context_layout.context_dim + state_layout.num_actions).to(
             self.device
@@ -667,6 +686,10 @@ class SupermimicTrainer:
                 self.reward_weights,
                 self.step_dt,
                 self.wheel_ids,
+                ppo_aligned=self.cfg.ppo_reward_alignment,
+                leg_ids=self.adapter.leg_joint_ids,
+                joint_limits=self.joint_limits,
+                include_body_pose_tracking=self.cfg.include_body_pose_tracking,
             )
             reward = sum(components.values())
             for name, value in components.items():
@@ -904,6 +927,13 @@ class SupermimicTrainer:
         return out
 
     def _lr_at(self, it: int) -> float:
+        if self.cfg.lr_schedule == "constant":
+            return self.cfg.lr
+        if self.cfg.lr_schedule != "cosine":
+            raise ValueError(
+                f"unknown lr_schedule={self.cfg.lr_schedule!r}; "
+                "expected 'cosine' or 'constant'"
+            )
         decay = max(self.lr_schedule_iterations, 1)
         return self.cfg.lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(it / decay, 1.0))))
 

@@ -168,6 +168,7 @@ def main(env_cfg, _agent_cfg=None) -> None:
         num_actions=action_dim,
         num_feet=len(AS2W_PIPERX_PROFILE.body_groups.wheels),
         observation_mode=observation_mode,
+        reward_aux_dim=int(state_layout_data.get("reward_aux_dim", 0)),
     )
     context_layout = ContextLayout(sim_dim=privileged_dim)
     adapter = AS2WPiperXAdapter(
@@ -226,6 +227,9 @@ def main(env_cfg, _agent_cfg=None) -> None:
             "Wheel state and wheel action dimensions differ: "
             f"state={adapter.wheel_joint_ids}, action={wheel_action_indices}"
         )
+    leg_action_indices = [
+        index for index in range(action_dim) if index not in set(wheel_action_indices)
+    ]
     print(
         f"[eval] robot_joints={robot.num_joints} joint_term_ids={joint_term._joint_ids} "
         f"action_dim={env.unwrapped.action_manager.total_action_dim} "
@@ -254,6 +258,12 @@ def main(env_cfg, _agent_cfg=None) -> None:
         command_term.time_left.fill_(1.0e6)
 
     wheel_action_sum = torch.zeros(len(commands), len(wheel_action_indices), device=adapter.device)
+    leg_action_abs_sum = torch.zeros(len(commands), device=adapter.device)
+    leg_action_std_sum = torch.zeros(len(commands), device=adapter.device)
+    wheel_action_abs_sum = torch.zeros(len(commands), device=adapter.device)
+    wheel_action_std_sum = torch.zeros(len(commands), device=adapter.device)
+    wheel_contact_count_sum = torch.zeros(len(commands), device=adapter.device)
+    body_height_sum = torch.zeros(len(commands), device=adapter.device)
     velocity_sum = torch.zeros_like(command)
     velocity_abs_error_sum = torch.zeros(len(commands), device=adapter.device)
     lateral_abs_error_sum = torch.zeros(len(commands), device=adapter.device)
@@ -337,6 +347,17 @@ def main(env_cfg, _agent_cfg=None) -> None:
             ).abs()
             yaw_rate_abs_error_sum += (data.root_ang_vel_b[:, 2] - command[:, 2]).abs()
             wheel_action_sum += action[:, wheel_action_indices]
+            leg_actions = action[:, leg_action_indices]
+            wheel_actions = action[:, wheel_action_indices]
+            leg_action_abs_sum += leg_actions.abs().mean(dim=-1)
+            leg_action_std_sum += leg_actions.std(dim=-1)
+            wheel_action_abs_sum += wheel_actions.abs().mean(dim=-1)
+            wheel_action_std_sum += wheel_actions.std(dim=-1)
+            measured_state = adapter.state()
+            body_height_sum += measured_state[:, state_layout.body_height].squeeze(-1)
+            if state_layout.reward_aux_dim > 0:
+                wheel_force = measured_state[:, state_layout.wheel_contact_force]
+                wheel_contact_count_sum += (wheel_force > 1.0).sum(dim=-1).float()
             reward_sum += reward
             reward_term_sum += env.unwrapped.reward_manager._step_reward.detach()
             done_count += done.long()
@@ -407,6 +428,12 @@ def main(env_cfg, _agent_cfg=None) -> None:
     measured_steps = max(measured_steps, 1)
     velocity_mean = velocity_sum / measured_steps
     wheel_action_mean = wheel_action_sum / measured_steps
+    leg_action_abs_mean = leg_action_abs_sum / measured_steps
+    leg_action_std_mean = leg_action_std_sum / measured_steps
+    wheel_action_abs_mean = wheel_action_abs_sum / measured_steps
+    wheel_action_std_mean = wheel_action_std_sum / measured_steps
+    wheel_contact_count_mean = wheel_contact_count_sum / measured_steps
+    body_height_mean = body_height_sum / measured_steps
     abs_vx_error = velocity_abs_error_sum / measured_steps
     abs_vy_error = lateral_abs_error_sum / measured_steps
     abs_wz_error = yaw_rate_abs_error_sum / measured_steps
@@ -445,7 +472,8 @@ def main(env_cfg, _agent_cfg=None) -> None:
 
     print(
         "vx_cmd,vy_cmd,wz_cmd,vx_mean,vy_mean,wz_mean,vx_abs_error,vy_abs_error,"
-        "wz_abs_error,reward,"
+        "wz_abs_error,reward,body_height,leg_action_abs,leg_action_std,"
+        "wheel_action_abs,wheel_action_std,wheel_contact_count,"
         "done_rate,fall_rate,timeout_rate,"
         + ",".join(f"wheel_{index}_action" for index in wheel_action_indices)
     )
@@ -458,6 +486,10 @@ def main(env_cfg, _agent_cfg=None) -> None:
             f"{velocity_mean[index, 1]:.6g},{velocity_mean[index, 2]:.6g},"
             f"{abs_vx_error[index]:.6g},{abs_vy_error[index]:.6g},"
             f"{abs_wz_error[index]:.6g},{reward_mean[index]:.6g},"
+            f"{body_height_mean[index]:.6g},{leg_action_abs_mean[index]:.6g},"
+            f"{leg_action_std_mean[index]:.6g},{wheel_action_abs_mean[index]:.6g},"
+            f"{wheel_action_std_mean[index]:.6g},"
+            f"{wheel_contact_count_mean[index]:.6g},"
             f"{done_count[index].item() / measured_steps:.6g},"
             f"{fall_count[index].item() / measured_steps:.6g},"
             f"{timeout_count[index].item() / measured_steps:.6g},{wheel_values}"

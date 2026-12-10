@@ -195,6 +195,22 @@ parser.add_argument(
     default=3.0,
     help="Symmetric clamp for raw actor actions in simulation, imagination, and export.",
 )
+parser.add_argument(
+    "--ppo_reward_alignment",
+    action="store_true",
+    help=(
+        "Use the active H85 PPO reward weights and semantics in imagined rollouts. "
+        "The world model additionally predicts leg torque and contact auxiliaries."
+    ),
+)
+parser.add_argument(
+    "--exclude_body_pose_reward",
+    action="store_true",
+    help=(
+        "Remove body height/pitch/roll tracking from the PPO-aligned reward. "
+        "Used by velocity-only comparison tasks."
+    ),
+)
 parser.add_argument("--critic_epochs", type=int, default=5)
 parser.add_argument("--critic_minibatches", type=int, default=4)
 parser.add_argument("--warmup_steps", type=int, default=64)
@@ -232,6 +248,12 @@ parser.add_argument(
         "Cosine-schedule horizon. New runs default to --iterations; resumed runs "
         "default to the horizon stored in the checkpoint."
     ),
+)
+parser.add_argument(
+    "--lr_schedule",
+    choices=("cosine", "constant"),
+    default="cosine",
+    help="Learning-rate schedule. Existing runs keep cosine by default.",
 )
 parser.add_argument("--log_dir", type=str, default=None)
 parser.add_argument(
@@ -312,7 +334,7 @@ from isaaclab_tasks.utils.hydra import hydra_task_config
 import rl_training.tasks  # noqa: F401
 from rl_training.supermimic.env_adapter import AS2WPiperXAdapter
 from rl_training.supermimic.rewards import RewardWeights
-from rl_training.supermimic.state import ContextLayout, StateLayout
+from rl_training.supermimic.state import REWARD_AUX_DIM, ContextLayout, StateLayout
 from rl_training.supermimic.trainer import SupermimicTrainer, TrainConfig
 from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_piperx.profile import (
     AS2W_PIPERX_PROFILE,
@@ -343,6 +365,7 @@ def main(env_cfg, _agent_cfg=None) -> None:
         num_actions=action_dim,
         num_feet=len(AS2W_PIPERX_PROFILE.body_groups.wheels),
         observation_mode=args_cli.observation_mode,
+        reward_aux_dim=REWARD_AUX_DIM if args_cli.ppo_reward_alignment else 0,
     )
     context_layout = ContextLayout(sim_dim=privileged_dim)
     adapter = AS2WPiperXAdapter(
@@ -402,6 +425,8 @@ def main(env_cfg, _agent_cfg=None) -> None:
         wheel_action_noise=args_cli.wheel_action_noise,
         hold_legs=args_cli.hold_legs,
         action_limit=args_cli.action_limit,
+        ppo_reward_alignment=args_cli.ppo_reward_alignment,
+        include_body_pose_tracking=not args_cli.exclude_body_pose_reward,
         critic_epochs=args_cli.critic_epochs,
         critic_minibatches=args_cli.critic_minibatches,
         warmup_steps=args_cli.warmup_steps,
@@ -412,6 +437,7 @@ def main(env_cfg, _agent_cfg=None) -> None:
         actor_grad_clip_value=args_cli.actor_grad_clip_value,
         seed=args_cli.seed,
         lr_schedule_iterations=args_cli.lr_schedule_iterations,
+        lr_schedule=args_cli.lr_schedule,
         checkpoint_iterations=_parse_iterations(args_cli.checkpoint_iters),
         checkpoint_dir=args_cli.checkpoint_dir,
         require_scratch=args_cli.require_scratch,

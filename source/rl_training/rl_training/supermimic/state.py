@@ -33,6 +33,9 @@ GOAL_MODE_DIMS = {
     "body_velocity": 3,
 }
 
+REWARD_AUX_DIM = 18
+"""Leg torques (12), wheel contact forces (4), and contact counts (2)."""
+
 
 def goal_dim_for_mode(mode: str) -> int:
     """Number of values stored for each future goal frame."""
@@ -52,6 +55,7 @@ class StateLayout:
     num_actions: int
     num_feet: int = 4
     observation_mode: str = "full"
+    reward_aux_dim: int = 0
 
     @property
     def lin_vel(self) -> slice:
@@ -79,7 +83,35 @@ class StateLayout:
 
     @property
     def state_dim(self) -> int:
+        return self.physical_dim + self.reward_aux_dim
+
+    @property
+    def physical_dim(self) -> int:
         return 10 + 2 * self.num_joints
+
+    @property
+    def reward_aux(self) -> slice:
+        return slice(self.physical_dim, self.state_dim)
+
+    @property
+    def leg_torque(self) -> slice:
+        start = self.physical_dim
+        return slice(start, start + 12)
+
+    @property
+    def wheel_contact_force(self) -> slice:
+        start = self.physical_dim + 12
+        return slice(start, start + self.num_feet)
+
+    @property
+    def nonwheel_contact_count(self) -> slice:
+        start = self.physical_dim + 12 + self.num_feet
+        return slice(start, start + 1)
+
+    @property
+    def base_contact_count(self) -> slice:
+        start = self.physical_dim + 13 + self.num_feet
+        return slice(start, start + 1)
 
     @property
     def history_step_dim(self) -> int:
@@ -108,6 +140,7 @@ class StateLayout:
             "joint_pos": state[..., self.joint_pos],
             "joint_vel": state[..., self.joint_vel],
             "body_height": state[..., self.body_height],
+            "reward_aux": state[..., self.reward_aux],
         }
 
     def pack(
@@ -118,21 +151,40 @@ class StateLayout:
         joint_pos: torch.Tensor,
         joint_vel: torch.Tensor,
         body_height: torch.Tensor,
+        reward_aux: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return torch.cat([lin_vel, ang_vel, gravity, joint_pos, joint_vel, body_height], dim=-1)
+        parts = [lin_vel, ang_vel, gravity, joint_pos, joint_vel, body_height]
+        if self.reward_aux_dim > 0:
+            if reward_aux is None:
+                raise ValueError("reward_aux is required when reward_aux_dim > 0")
+            parts.append(reward_aux)
+        elif reward_aux is not None:
+            raise ValueError("reward_aux must be omitted when reward_aux_dim == 0")
+        return torch.cat(parts, dim=-1)
 
     def state_scales(self, device: torch.device | str = "cpu") -> torch.Tensor:
         """Bryson-style scales used to balance the world-model loss."""
-        scales = torch.cat(
-            [
-                torch.full((3,), 0.20),  # lin vel [m/s]
-                torch.full((3,), 0.50),  # ang vel [rad/s]
-                torch.full((3,), 0.05),  # projected gravity
-                torch.full((self.num_joints,), 0.10),  # joint pos [rad]
-                torch.full((self.num_joints,), 1.00),  # joint vel [rad/s]
-                torch.full((1,), 0.02),  # body height [m]
-            ]
-        )
+        parts = [
+            torch.full((3,), 0.20),  # lin vel [m/s]
+            torch.full((3,), 0.50),  # ang vel [rad/s]
+            torch.full((3,), 0.05),  # projected gravity
+            torch.full((self.num_joints,), 0.10),  # joint pos [rad]
+            torch.full((self.num_joints,), 1.00),  # joint vel [rad/s]
+            torch.full((1,), 0.02),  # body height [m]
+        ]
+        if self.reward_aux_dim > 0:
+            if self.reward_aux_dim != REWARD_AUX_DIM:
+                raise ValueError(
+                    f"reward_aux_dim must be 0 or {REWARD_AUX_DIM}, got {self.reward_aux_dim}"
+                )
+            parts.extend(
+                [
+                    torch.full((12,), 20.0),  # applied leg torque [N m]
+                    torch.full((self.num_feet,), 100.0),  # wheel contact force [N]
+                    torch.ones(2),  # contact counts
+                ]
+            )
+        scales = torch.cat(parts)
         return scales.to(device)
 
 
@@ -169,6 +221,18 @@ def _zero_wheels(joint_pos: torch.Tensor, wheel_ids: Sequence[int] | None) -> to
     out = joint_pos.clone()
     out[..., list(wheel_ids)] = 0.0
     return out
+
+
+def pitch_from_gravity(gravity: torch.Tensor) -> torch.Tensor:
+    """Return pitch using the same sign convention as XYZ Euler angles."""
+    gravity = gravity / gravity.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    return torch.asin((-gravity[..., 0]).clamp(-1.0, 1.0))
+
+
+def roll_from_gravity(gravity: torch.Tensor) -> torch.Tensor:
+    """Return roll using the same sign convention as XYZ Euler angles."""
+    gravity = gravity / gravity.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    return torch.atan2(-gravity[..., 1], -gravity[..., 2])
 
 
 def policy_obs_from_state(
@@ -305,8 +369,8 @@ def waypoint_goal_trajectory(
 
     gravity = s["gravity"]
     gravity = gravity / gravity.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-    current_pitch = torch.asin(gravity[..., 0].clamp(-1.0, 1.0))
-    current_roll = torch.atan2(-gravity[..., 1], -gravity[..., 2])
+    current_pitch = pitch_from_gravity(gravity)
+    current_roll = roll_from_gravity(gravity)
     height = smooth_ramp(s["body_height"][..., 0], body_pose[..., 0], ramp_steps)
     pitch = smooth_ramp(current_pitch, body_pose[..., 1], ramp_steps)
     roll = smooth_ramp(current_roll, body_pose[..., 2], ramp_steps)
@@ -466,7 +530,22 @@ def sanitize_state(
         joint_pos = torch.maximum(torch.minimum(joint_pos, hi), lo)
     joint_vel = torch.nan_to_num(s["joint_vel"], nan=0.0, posinf=100.0, neginf=-100.0).clamp(-100.0, 100.0)
     body_height = torch.nan_to_num(s["body_height"], nan=0.0).clamp(0.0, 1.5)
-    return layout.pack(lin_vel, ang_vel, gravity, joint_pos, joint_vel, body_height)
+    reward_aux = None
+    if layout.reward_aux_dim > 0:
+        aux = torch.nan_to_num(s["reward_aux"], nan=0.0, posinf=100.0, neginf=-100.0)
+        torque = aux[..., :12].clamp(-100.0, 100.0)
+        forces = aux[..., 12:16].clamp(0.0, 1000.0)
+        counts = aux[..., 16:18].clamp(0.0, 32.0)
+        reward_aux = torch.cat([torque, forces, counts], dim=-1)
+    return layout.pack(
+        lin_vel,
+        ang_vel,
+        gravity,
+        joint_pos,
+        joint_vel,
+        body_height,
+        reward_aux=reward_aux,
+    )
 
 
 __all__ = [
@@ -478,6 +557,8 @@ __all__ = [
     "history_step_from_state",
     "history_window_from_states",
     "policy_obs_from_state",
+    "pitch_from_gravity",
+    "roll_from_gravity",
     "sanitize_state",
     "waypoint_goal_trajectory",
 ]
