@@ -1,8 +1,8 @@
 """Run the head-mount training queue locally with a health watchdog.
 
 One Isaac Lab job runs at a time. The watchdog follows the training log,
-reports the estimated time to the 5000-iteration milestone, and kills the job
-when it stalls, crashes, produces NaN losses, or loses the GPU.
+reports every N-iteration milestone, and kills the job when it stalls, crashes,
+produces NaN losses, or loses the GPU.
 
 Example:
 
@@ -60,6 +60,16 @@ TASKS = {
         "experiment": "history_anchor_as2w_piperx_headmount_h85d435_stairs",
         "iterations": 1200,
         "resume_from_previous": "h85d435_stairs_easy",
+    },
+    "h85d435_stairs_long_mix": {
+        "task": "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-Long-v0",
+        "run": "local_h85d435_stairs_long_mix_10500",
+        "experiment": "history_anchor_as2w_piperx_headmount_h85d435_stairs",
+        "iterations": 10500,
+        "resume_checkpoint": (
+            "logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_stairs/"
+            "2026-12-07_00-37-08_local_h85d435_stairs_main_1200/model_1199.pt"
+        ),
     },
 }
 
@@ -275,7 +285,7 @@ def run_job(key: str, spec: dict, args: argparse.Namespace, tee: Tee) -> str:
         )
 
     last_iteration = -1
-    milestone_done = False
+    next_milestone = args.milestone
     last_vram_poll = 0.0
     high_vram_reads = 0
     reason = ""
@@ -326,8 +336,7 @@ def run_job(key: str, spec: dict, args: argparse.Namespace, tee: Tee) -> str:
                 else:
                     high_vram_reads = 0
 
-            if state.iteration >= args.milestone and not milestone_done:
-                milestone_done = True
+            if state.iteration >= next_milestone:
                 elapsed = now - start
                 avg = state.avg_iter_time
                 remaining = max(0, state.total_iterations - state.iteration)
@@ -336,6 +345,8 @@ def run_job(key: str, spec: dict, args: argparse.Namespace, tee: Tee) -> str:
                     f"avg_iter={avg:.2f}s; eta_total={fmt_duration(avg * remaining)}; "
                     f"mean_reward={state.metrics.get('Mean reward', '?')}; vram={state.vram_mib} MiB"
                 )
+                while next_milestone <= state.iteration:
+                    next_milestone += args.milestone
 
             write_status(
                 status_path,
@@ -348,7 +359,11 @@ def run_job(key: str, spec: dict, args: argparse.Namespace, tee: Tee) -> str:
                     "total_iterations": state.total_iterations,
                     "elapsed_s": round(now - start, 1),
                     "avg_iter_s": round(state.avg_iter_time, 3),
-                    "eta_milestone_s": round(state.avg_iter_time * max(0, args.milestone - state.iteration), 1),
+                    "next_milestone": next_milestone,
+                    "eta_milestone_s": round(
+                        state.avg_iter_time * max(0, next_milestone - state.iteration),
+                        1,
+                    ),
                     "eta_total_s": round(state.avg_iter_time * max(0, state.total_iterations - state.iteration), 1),
                     "vram_mib": state.vram_mib,
                     "mean_reward": state.metrics.get("Mean reward"),
@@ -410,7 +425,7 @@ def parse_args() -> argparse.Namespace:
         default="rigid,flex",
         help=(
             "comma separated subset of: rigid,flex,h85d435_attitude,"
-            "h85d435_stairs_easy,h85d435_stairs"
+            "h85d435_stairs_easy,h85d435_stairs,h85d435_stairs_long_mix"
         ),
     )
     parser.add_argument("--num-envs", type=int, default=4096)

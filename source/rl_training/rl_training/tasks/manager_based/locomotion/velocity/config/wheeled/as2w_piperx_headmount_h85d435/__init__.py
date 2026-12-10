@@ -20,6 +20,8 @@ Tasks:
   stair warm-up with 0.03-0.08 m risers.
 * ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-v0`` - blind stair
   training with 0.04-0.12 m risers and a fall-gated curriculum.
+* ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-Long-v0`` - long
+  mixed-stair refinement from the best short-run checkpoint.
 """
 
 import gymnasium as gym
@@ -97,6 +99,20 @@ gym.register(
         "env_cfg_entry_point": f"{__name__}.low_level.stair_env_cfg:AS2WPiperXH85D435StairEnvCfg",
         "rsl_rl_cfg_entry_point": (
             f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435StairPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-Long-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.stair_env_cfg:AS2WPiperXH85D435StairLongEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435StairLongPPORunnerCfg"
         ),
     },
 )

@@ -42,3 +42,18 @@ class AS2WPiperXH85D435StairUpFocusPPORunnerCfg(AS2WPiperXH85D435StairWarmupPPOR
     """Low-noise continuation focused on upstairs progress."""
 
     max_iterations = 800
+
+
+@configclass
+class AS2WPiperXH85D435StairLongPPORunnerCfg(AS2WPiperXH85D435StairPPORunnerCfg):
+    """Long mixed-stair refinement from the reset-fixed short-run checkpoint."""
+
+    max_iterations = 10500
+    save_interval = 100
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.policy.init_noise_std = 0.35
+        self.policy.max_noise_std = 0.55
+        self.algorithm.learning_rate = 2.0e-4
+        self.algorithm.constraint_coef_schedule = (0.05, 0.10, 0, 10500)

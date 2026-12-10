@@ -122,6 +122,30 @@ def _module():
     return module
 
 
+def _set_terrain_categories(
+    env: _Env,
+    names: tuple[str, ...],
+    terrain_types: list[int] | None = None,
+) -> None:
+    proportions = 1.0 / len(names)
+    env.scene.terrain.cfg.terrain_generator = types.SimpleNamespace(
+        curriculum=True,
+        num_cols=len(names),
+        sub_terrains={
+            name: types.SimpleNamespace(proportion=proportions)
+            for name in names
+        },
+    )
+    env.scene.terrain.terrain_types = torch.tensor(
+        terrain_types
+        if terrain_types is not None
+        else [
+            index % len(names)
+            for index in range(env.scene.terrain.terrain_levels.numel())
+        ]
+    )
+
+
 def test_promotes_after_distance_with_no_falls():
     module = _module()
     env = _Env(2)
@@ -165,6 +189,42 @@ def test_low_progress_demotes():
         max_demotion_distance=0.8,
     )
     torch.testing.assert_close(env.scene.terrain.last_move_down, torch.tensor([True]))
+
+
+def test_zero_command_does_not_promote():
+    module = _module()
+    env = _Env(1)
+    env.command_manager.value[0, 0] = 0.0
+    env.scene.robot.data.root_pos_w[0, 0] = 2.0
+    module.stair_terrain_levels_fall_gated(env, torch.tensor([0]), promotion_distance=1.6)
+    torch.testing.assert_close(env.scene.terrain.last_move_up, torch.tensor([False]))
+
+
+def test_fall_rate_is_gated_per_terrain_category():
+    module = _module()
+    env = _Env(4)
+    _set_terrain_categories(
+        env,
+        ("pyramid_stairs", "pyramid_stairs_inv"),
+        terrain_types=[0, 0, 1, 1],
+    )
+    env.scene.robot.data.root_pos_w[:, 0] = 2.0
+    env.termination_manager.terminated[0] = True
+
+    out = module.stair_terrain_levels_fall_gated(
+        env,
+        torch.arange(4),
+        promotion_distance=1.6,
+        max_fall_rate=0.02,
+    )
+
+    # Downstairs has one fall in two resets, but that must not block upstairs.
+    torch.testing.assert_close(
+        env.scene.terrain.last_move_up,
+        torch.tensor([False, False, True, True]),
+    )
+    assert float(out["rolling_fall_rate_pyramid_stairs"]) == 0.5
+    assert float(out["rolling_fall_rate_pyramid_stairs_inv"]) == 0.0
 
 
 def test_initial_reset_does_not_change_levels():

@@ -27,7 +27,12 @@ if TYPE_CHECKING:
 _FALL_WINDOW = 256
 
 
-def _rolling_fall_rate(env: ManagerBasedRLEnv, fell: torch.Tensor) -> torch.Tensor:
+def _rolling_fall_rate(
+    env: ManagerBasedRLEnv,
+    fell: torch.Tensor,
+    category_ids: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, dict[int, torch.Tensor]]:
+    """Update the global fall history and, optionally, per-terrain histories."""
     history = getattr(env, "_stair_fall_history", None)
     if history is None or history.device != fell.device:
         history = torch.zeros(_FALL_WINDOW, dtype=torch.bool, device=fell.device)
@@ -44,7 +49,45 @@ def _rolling_fall_rate(env: ManagerBasedRLEnv, fell: torch.Tensor) -> torch.Tens
     env._stair_fall_history_count = min(int(env._stair_fall_history_count) + count, _FALL_WINDOW)
 
     valid = history[: int(env._stair_fall_history_count)]
-    return valid.float().mean()
+    rolling_fall_rate = valid.float().mean()
+    if category_ids is None:
+        return rolling_fall_rate
+
+    state = getattr(env, "_stair_fall_history_by_category", None)
+    if state is None:
+        state = {}
+        env._stair_fall_history_by_category = state
+
+    category_rates: dict[int, torch.Tensor] = {}
+    for category in torch.unique(category_ids).tolist():
+        category = int(category)
+        category_state = state.get(category)
+        if category_state is None or category_state["history"].device != fell.device:
+            category_state = {
+                "history": torch.zeros(_FALL_WINDOW, dtype=torch.bool, device=fell.device),
+                "count": 0,
+                "cursor": 0,
+            }
+            state[category] = category_state
+
+        category_fell = fell[category_ids == category]
+        category_count = min(int(category_fell.numel()), _FALL_WINDOW)
+        if category_count == 0:
+            continue
+        category_cursor = int(category_state["cursor"])
+        category_indices = (
+            category_cursor + torch.arange(category_count, device=fell.device)
+        ) % _FALL_WINDOW
+        category_state["history"][category_indices] = category_fell[-category_count:]
+        category_state["cursor"] = (category_cursor + category_count) % _FALL_WINDOW
+        category_state["count"] = min(
+            int(category_state["count"]) + category_count,
+            _FALL_WINDOW,
+        )
+        category_valid = category_state["history"][: int(category_state["count"])]
+        category_rates[category] = category_valid.float().mean()
+
+    return rolling_fall_rate, category_rates
 
 
 def stair_terrain_levels_fall_gated(
@@ -86,15 +129,36 @@ def stair_terrain_levels_fall_gated(
     command = env.command_manager.get_command("base_velocity")[env_ids]
     required = torch.norm(command[:, :2], dim=1) * env.max_episode_length_s
     fell = env.termination_manager.terminated[env_ids].bool()
-    rolling_fall_rate = _rolling_fall_rate(env, fell)
+    category_ids, category_names = _terrain_category_ids(terrain)
+    category_fall_rates: dict[int, torch.Tensor] = {}
+    if category_ids is not None:
+        rolling_fall_rate, category_fall_rates = _rolling_fall_rate(
+            env,
+            fell,
+            category_ids[env_ids],
+        )
+        env_category_ids = category_ids[env_ids]
+        fall_gate = torch.stack(
+            [
+                category_fall_rates.get(
+                    int(category),
+                    torch.zeros((), device=fell.device),
+                )
+                for category in env_category_ids
+            ]
+        ) < max_fall_rate
+    else:
+        rolling_fall_rate = _rolling_fall_rate(env, fell)
+        fall_gate = rolling_fall_rate < max_fall_rate
 
     demotion_distance = torch.minimum(
         required * demotion_fraction,
         torch.full_like(required, max_demotion_distance),
     )
     progress_fail = (required > min_required_distance) & (distance < demotion_distance)
+    command_active = required > min_required_distance
 
-    move_up = (distance > promotion_distance) & ~fell & (rolling_fall_rate < max_fall_rate)
+    move_up = (distance > promotion_distance) & ~fell & fall_gate & command_active
     move_down = (fell | progress_fail) & ~move_up
     terrain.update_env_origins(env_ids, move_up, move_down)
 
@@ -106,6 +170,9 @@ def stair_terrain_levels_fall_gated(
         "rolling_fall_rate": rolling_fall_rate,
         "mean_distance_m": distance.mean(),
     }
+    for category, rate in category_fall_rates.items():
+        if category < len(category_names):
+            state[f"rolling_fall_rate_{category_names[category]}"] = rate
 
     column_names = _column_names(terrain)
     if column_names is not None:
@@ -119,6 +186,30 @@ def stair_terrain_levels_fall_gated(
 
 
 _COLUMN_NAMES_CACHE: dict[int, list[str] | None] = {}
+_CATEGORY_IDS_CACHE: dict[tuple[int, tuple[str, ...]], tuple[torch.Tensor, list[str]]] = {}
+
+
+def _terrain_category_ids(terrain: TerrainImporter) -> tuple[torch.Tensor | None, list[str]]:
+    """Map each terrain column to a stable sub-terrain category index."""
+    column_names = _column_names(terrain)
+    if column_names is None:
+        return None, []
+
+    category_names = list(dict.fromkeys(column_names))
+    key = (id(terrain), tuple(column_names))
+    cached = _CATEGORY_IDS_CACHE.get(key)
+    if cached is None:
+        category_index = {name: index for index, name in enumerate(category_names)}
+        column_category_ids = torch.tensor(
+            [category_index[name] for name in column_names],
+            dtype=torch.long,
+        )
+        cached = (column_category_ids, category_names)
+        _CATEGORY_IDS_CACHE[key] = cached
+
+    column_category_ids, category_names = cached
+    terrain_types = terrain.terrain_types
+    return column_category_ids.to(terrain_types.device)[terrain_types], category_names
 
 
 def _column_names(terrain: TerrainImporter) -> list[str] | None:
