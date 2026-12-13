@@ -22,6 +22,12 @@ Tasks:
   training with 0.04-0.12 m risers and a fall-gated curriculum.
 * ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Stairs-Long-v0`` - long
   mixed-stair refinement from the best short-run checkpoint.
+* ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Easy-v0`` - no-stair
+  rough/slope rehab with a 5D command curriculum and moving IK targets.
+* ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-v0`` - main
+  no-stair rough/slope training.
+* ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Hard-v0`` - hardening
+  with full commands, faster IK targets and low boxes.
 """
 
 import gymnasium as gym
@@ -211,6 +217,74 @@ gym.register(
         ),
         "rsl_rl_cfg_entry_point": (
             f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435StairPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Easy-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.rough_env_cfg:AS2WPiperXH85D435RoughEasyEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435RoughWarmupPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.low_level.rough_env_cfg:AS2WPiperXH85D435RoughEnvCfg",
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435RoughPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Hard-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.rough_env_cfg:AS2WPiperXH85D435RoughHardEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435RoughHardPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-play-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.rough_env_cfg:AS2WPiperXH85D435RoughEnvCfg_PLAY"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435RoughPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Hard-play-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.rough_env_cfg:AS2WPiperXH85D435RoughHardEnvCfg_PLAY"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435RoughHardPPORunnerCfg"
         ),
     },
 )

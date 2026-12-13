@@ -71,6 +71,52 @@ TASKS = {
             "2026-12-07_00-37-08_local_h85d435_stairs_main_1200/model_1199.pt"
         ),
     },
+    "h85d435_rough_rehab": {
+        "task": "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Easy-v0",
+        "run": "local_h85d435_rough_rehab_1000",
+        "experiment": "history_anchor_as2w_piperx_headmount_h85d435_rough",
+        "iterations": 1000,
+        "resume_checkpoint": (
+            "logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_stairs/"
+            "2026-12-08_23-47-30_local_h85d435_stairs_long_mix_10500/model_3000.pt"
+        ),
+    },
+    "h85d435_rough_main": {
+        "task": "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-v0",
+        "run": "local_h85d435_rough_main_10000",
+        "experiment": "history_anchor_as2w_piperx_headmount_h85d435_rough",
+        "iterations": 10000,
+        "resume_from_previous": "h85d435_rough_rehab",
+    },
+    "h85d435_rough_hard": {
+        "task": "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Hard-v0",
+        "run": "local_h85d435_rough_hard_4000",
+        "experiment": "history_anchor_as2w_piperx_headmount_h85d435_rough",
+        "iterations": 4000,
+        "resume_from_previous": "h85d435_rough_main",
+    },
+    "h85d435_rough_main_resume": {
+        "task": "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-v0",
+        "run": "local_h85d435_rough_main_resume3_10000",
+        "experiment": "history_anchor_as2w_piperx_headmount_h85d435_rough",
+        "iterations": 1700,
+        "resume_checkpoint": (
+            "logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/"
+            "2026-12-11_16-28-20_local_h85d435_rough_main_resume2_10000/model_8300.pt"
+        ),
+        "reset_iteration": False,
+    },
+    "h85d435_rough_hard_resume": {
+        "task": "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Hard-v0",
+        "run": "local_h85d435_rough_hard_resume2_4000",
+        "experiment": "history_anchor_as2w_piperx_headmount_h85d435_rough",
+        "iterations": 2600,
+        "resume_checkpoint": (
+            "logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/"
+            "2026-12-12_00-21-22_local_h85d435_rough_hard_4000/model_1400.pt"
+        ),
+        "reset_iteration": False,
+    },
 }
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -231,12 +277,15 @@ def run_job(key: str, spec: dict, args: argparse.Namespace, tee: Tee) -> str:
     status_path = QUEUE_DIR / "status.json"
 
     resume_args = ""
+    reset_iteration_arg = (
+        " --reset_iteration" if bool(spec.get("reset_iteration", True)) else ""
+    )
     if spec.get("resume_checkpoint"):
         resume_checkpoint = REPO_ROOT / spec["resume_checkpoint"]
         if not resume_checkpoint.is_file():
             tee.write(f"[fail] {key}: resume checkpoint not found: {resume_checkpoint}")
             return "failed"
-        resume_args = f' --resume --reset_iteration --checkpoint "{resume_checkpoint}"'
+        resume_args = f' --resume{reset_iteration_arg} --checkpoint "{resume_checkpoint}"'
     elif spec.get("resume_from_previous"):
         checkpoint_file = QUEUE_DIR / f"{spec['resume_from_previous']}_checkpoint.txt"
         if not checkpoint_file.is_file():
@@ -246,13 +295,13 @@ def run_job(key: str, spec: dict, args: argparse.Namespace, tee: Tee) -> str:
         if not resume_checkpoint.is_file():
             tee.write(f"[fail] {key}: previous checkpoint not found: {resume_checkpoint}")
             return "failed"
-        resume_args = f' --resume --reset_iteration --checkpoint "{resume_checkpoint}"'
+        resume_args = f' --resume{reset_iteration_arg} --checkpoint "{resume_checkpoint}"'
     elif spec.get("resume_run"):
         resume_checkpoint = RUN_ROOT / spec["resume_experiment"] / spec["resume_run"] / spec["resume_checkpoint"]
         if not resume_checkpoint.is_file():
             tee.write(f"[fail] {key}: resume checkpoint not found: {resume_checkpoint}")
             return "failed"
-        resume_args = f' --resume --reset_iteration --checkpoint "{resume_checkpoint}"'
+        resume_args = f' --resume{reset_iteration_arg} --checkpoint "{resume_checkpoint}"'
     command = (
         f'conda run --no-capture-output -n {CONDA_ENV} cmd /c "chcp 65001 >nul && '
         f'"{ISAACLAB_BAT}" -p "{TRAIN_PY}" --task {spec["task"]} --num_envs {args.num_envs} '
@@ -425,7 +474,9 @@ def parse_args() -> argparse.Namespace:
         default="rigid,flex",
         help=(
             "comma separated subset of: rigid,flex,h85d435_attitude,"
-            "h85d435_stairs_easy,h85d435_stairs,h85d435_stairs_long_mix"
+            "h85d435_stairs_easy,h85d435_stairs,h85d435_stairs_long_mix,"
+            "h85d435_rough_rehab,h85d435_rough_main,h85d435_rough_hard,"
+            "h85d435_rough_main_resume,h85d435_rough_hard_resume"
         ),
     )
     parser.add_argument("--num-envs", type=int, default=4096)

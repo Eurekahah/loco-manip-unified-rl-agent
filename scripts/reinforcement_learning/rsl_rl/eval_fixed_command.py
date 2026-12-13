@@ -1,7 +1,7 @@
 # Copyright (c) 2025 Deep Robotics
 # SPDX-License-Identifier: BSD-3-Clause
 #
-"""固定命令 eval：把 vx/vy/wz 钉死，测"同命令下"的回报、速度误差与终止构成。
+"""固定命令 eval：把 3D 或 5D 命令钉死，测同命令下的回报、误差与终止构成。
 
 为什么需要它
 ------------
@@ -13,6 +13,7 @@
 
 * 每回合回报 / 回合长度 / 每秒回报（与 `Train/mean_reward[_/time]` 同口径，但命令固定）；
 * 线速度 xy 误差与 yaw 角速度误差（与 `Metrics/base_velocity/error_vel_*` 同定义）；
+* 可选 5D 机身高度/pitch 命令，以及 static/slow/fast 三种 IK 目标模式；
 * 终止构成（倾角 / 高度 / 出界 / 超时）。
 
 怎么保证"命令真的固定"
@@ -39,6 +40,10 @@ push / reset 外力**保留**（= 任务原始强度），只在观测侧关掉�
 
     # 多档命令（分号分隔）与 JSON 落盘
     ... --commands "1.0,0,0;3.0,0,0;0,0,0;0.8,0.6,0.6" --out /tmp/eval.json
+
+    # 5D 固定命令：vx,vy,wz,height,pitch
+    ... --commands "0.3,0,0,0.4466,0;0.6,0.2,0.3,0.40,-0.1" \
+        --arm-mode slow --out /tmp/eval_5d.json
 
 默认三档：巡航 1.0 m/s、高速 3.0 m/s、站立 0（都在训练末段 vx ±4 的范围内）。
 每个 checkpoint 一个进程（一个 Isaac env），要比较多个 checkpoint 就并行/串行跑多次，
@@ -104,7 +109,13 @@ parser.add_argument(
     "--commands",
     type=str,
     default=DEFAULT_COMMANDS,
-    help='分号分隔的固定命令，元素是 "vx,vy,wz"（m/s, m/s, rad/s）',
+    help='分号分隔的固定命令，元素是 "vx,vy,wz" 或 "vx,vy,wz,height,pitch"',
+)
+parser.add_argument(
+    "--arm-mode",
+    choices=("keep", "static", "slow", "fast"),
+    default="keep",
+    help="机械臂 IK 目标模式：keep=沿用任务配置，static=固定锚点，slow/fast=不同速度的随机目标",
 )
 parser.add_argument("--label", type=str, default=None, help="表里的策略名（默认取 checkpoint 的父目录名）")
 parser.add_argument("--out", type=str, default=None, help="把结果 JSON 写到这里")
@@ -143,23 +154,68 @@ from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
 from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlVecEnvWrapper  # noqa: E402
 from rsl_rl.runners import OnPolicyRunnerHis  # noqa: E402
 
+from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_piperx_headmount.profile import (
+    AS2W_PIPERX_PROFILE,
+)
 import rl_training.tasks  # noqa: F401,E402
 
 
-def parse_commands(spec: str) -> list[tuple[float, float, float]]:
-    """``"1.0,0,0;0,0,0"`` → ``[(1.0, 0.0, 0.0), (0.0, 0.0, 0.0)]``。"""
-    out: list[tuple[float, float, float]] = []
+def parse_commands(
+    spec: str,
+) -> list[tuple[float, float, float, float | None, float | None]]:
+    """Parse 3D or 5D fixed commands.
+
+    Accepted chunks are ``vx,vy,wz`` or ``vx,vy,wz,height,pitch``.  A 3D
+    command keeps the task's body-pose command distribution unchanged.
+    """
+    out: list[tuple[float, float, float, float | None, float | None]] = []
     for chunk in spec.split(";"):
         chunk = chunk.strip()
         if not chunk:
             continue
         vals = [float(x) for x in chunk.split(",")]
-        if len(vals) != 3:
-            raise ValueError(f"命令格式应为 'vx,vy,wz'，收到 {chunk!r}")
-        out.append((vals[0], vals[1], vals[2]))
+        if len(vals) == 3:
+            out.append((vals[0], vals[1], vals[2], None, None))
+        elif len(vals) == 5:
+            out.append((vals[0], vals[1], vals[2], vals[3], vals[4]))
+        else:
+            raise ValueError(
+                f"命令格式应为 'vx,vy,wz' 或 'vx,vy,wz,height,pitch'，收到 {chunk!r}"
+            )
     if not out:
         raise ValueError("至少要给一档命令")
     return out
+
+
+def _configure_arm_command(env_cfg, mode: str) -> None:
+    """Set the IK target distribution before the environment is created."""
+    if mode == "keep":
+        return
+    ee_cfg = env_cfg.commands.ee_pose
+    if mode == "static":
+        anchor = AS2W_PIPERX_PROFILE.ee_anchor
+        ee_cfg.ranges.p_l = (anchor.p_l, anchor.p_l)
+        ee_cfg.ranges.p_pitch = (anchor.p_pitch, anchor.p_pitch)
+        ee_cfg.ranges.p_yaw = (anchor.p_yaw, anchor.p_yaw)
+        ee_cfg.ranges.o_roll = (0.0, 0.0)
+        ee_cfg.ranges.o_pitch = (0.0, 0.0)
+        ee_cfg.ranges.o_yaw = (0.0, 0.0)
+        ee_cfg.ranges.T_traj = (1.0, 1.0)
+        ee_cfg.resampling_time_range = (1.0e9, 1.0e9)
+        return
+
+    ee_cfg.ranges.p_l = AS2W_PIPERX_PROFILE.ee_workspace[0]
+    ee_cfg.ranges.p_pitch = AS2W_PIPERX_PROFILE.ee_workspace[1]
+    ee_cfg.ranges.p_yaw = AS2W_PIPERX_PROFILE.ee_workspace[2]
+    ee_cfg.ranges.o_roll = (-0.3927, 0.3927)
+    ee_cfg.ranges.o_pitch = (-0.3927, 0.3927)
+    ee_cfg.ranges.o_yaw = (-3.1416, 3.1416)
+    if mode == "slow":
+        ee_cfg.resampling_time_range = (4.0, 6.0)
+        ee_cfg.ranges.T_traj = (1.5, 3.0)
+    else:
+        ee_cfg.resampling_time_range = (1.5, 3.0)
+        ee_cfg.ranges.T_traj = (0.6, 1.5)
 
 
 def _fmt(value: float | None, spec: str = ".3f") -> str:
@@ -208,6 +264,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         env_cfg.scene.terrain.terrain_generator.num_rows = 5
         env_cfg.scene.terrain.terrain_generator.num_cols = 5
         env_cfg.scene.terrain.terrain_generator.curriculum = False
+    _configure_arm_command(env_cfg, args_cli.arm_mode)
 
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg)
@@ -230,6 +287,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     policy = runner.get_inference_policy(device=device)
 
     term = unwrapped.command_manager.get_term("base_velocity")
+    body_term = unwrapped.command_manager.get_term("body_pose")
+    body_resample_original = body_term._resample_command
     # 回合 reset 也不重采样（每个 step 前还会重写一次命令缓冲，双保险）
     term._resample_command = lambda env_ids: None  # noqa: ARG005
 
@@ -263,11 +322,21 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     rows: list[dict] = []
 
     for cmd in commands:
-        cmd_t = torch.tensor(cmd, device=device, dtype=torch.float32).repeat(n_envs, 1)
+        cmd_t = torch.tensor(cmd[:3], device=device, dtype=torch.float32).repeat(n_envs, 1)
+        body_t = None
+        if cmd[3] is not None and cmd[4] is not None:
+            body_t = torch.tensor(
+                [cmd[3], cmd[4], 0.0], device=device, dtype=torch.float32
+            ).repeat(n_envs, 1)
+            body_term._resample_command = lambda env_ids: None  # noqa: ARG005
+        else:
+            body_term._resample_command = body_resample_original
 
         def pin_and_step(actions: torch.Tensor | None):
             """写死命令 → （可选）施加动作 → 返回新 obs。"""
             term.vel_command_b[:] = cmd_t
+            if body_t is not None:
+                body_term.command[:] = body_t
             if actions is None:
                 actions = torch.zeros(n_envs, env.num_actions, device=device)
             with torch.inference_mode():
@@ -281,6 +350,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
 
         # 1) 清场（丢弃上一档命令留下的回合）→ 2) 预热（重填 history、让瞬态过去）→ 3) 再清场
         term.vel_command_b[:] = cmd_t
+        if body_t is not None:
+            body_term.command[:] = body_t
         obs = force_episode_boundary(obs)
         for _ in range(args_cli.warmup):
             obs = pin_and_step(policy(obs))
@@ -341,6 +412,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
                 )
                 stair_state["samples"] += 1
             term.vel_command_b[:] = cmd_t
+            if body_t is not None:
+                body_term.command[:] = body_t
             with torch.inference_mode():
                 obs, rew, dones, _ = env.step(policy(obs))
             ret += rew
@@ -423,7 +496,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             "label": label,
             "checkpoint": ckpt,
             "task": task_name,
-            "command": {"vx": cmd[0], "vy": cmd[1], "wz": cmd[2]},
+            "command": {
+                "vx": cmd[0],
+                "vy": cmd[1],
+                "wz": cmd[2],
+                "height": cmd[3],
+                "pitch": cmd[4],
+                "roll": 0.0 if cmd[3] is not None else None,
+            },
             "episodes": n_ep,
             "ep_return": float(sum(ep_returns) / n_ep) if n_ep else None,
             "ep_length": float(sum(ep_lengths) / n_ep) if n_ep else None,
@@ -440,7 +520,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         }
         rows.append(row)
         print(
-            f"[RESULT] cmd=({cmd[0]:+.2f},{cmd[1]:+.2f},{cmd[2]:+.2f})  "
+            f"[RESULT] cmd=({cmd[0]:+.2f},{cmd[1]:+.2f},{cmd[2]:+.2f}"
+            + (
+                f",{cmd[3]:.4f},{cmd[4]:+.3f})"
+                if cmd[3] is not None and cmd[4] is not None
+                else ")"
+            )
+            + "  "
             f"episodes={n_ep}  ep_return={_fmt(row['ep_return'])}  ep_len={_fmt(row['ep_length'], '.1f')}  "
             f"err_xy={row['err_vel_xy']:.4f}  err_yaw={row['err_vel_yaw']:.4f}  "
             f"disp_xy={row['disp_xy']:.3f}m  disp_yaw={row['disp_yaw']:.3f}rad  "
@@ -458,7 +544,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     # ---------------- 汇总表（Markdown） ----------------
     print("\n### 固定命令 eval —— " + label)
     print()
-    print("| 命令 (vx,vy,wz) | 回合数 | 每回合回报 | 回合长度 | 回报/秒 | `error_vel_xy` | `error_vel_yaw` | 摔倒率 |")
+    print("| 命令 (vx,vy,wz[,height,pitch]) | 回合数 | 每回合回报 | 回合长度 | 回报/秒 | `error_vel_xy` | `error_vel_yaw` | 摔倒率 |")
     print("|---|---|---|---|---|---|---|---|")
     for r in rows:
         c = r["command"]
