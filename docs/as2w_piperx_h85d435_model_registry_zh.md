@@ -258,6 +258,36 @@ logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/
 docs/as2w_piperx_h85d435_rough_training_zh.md
 ```
 
+## 3.1 Rough Retrain 候选（2026-12-16）
+
+Main continuation 最终模型：
+
+```text
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/
+  2026-12-15_22-12-04_remote_main_cont_from1300_5700/model_5699.pt
+```
+
+Hard 最终模型：
+
+```text
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/
+  2026-12-15_22-23-14_remote_hard_from_main100_4000/model_3999.pt
+```
+
+固定 mixed 5D 评测显示：
+
+- yaw 跟踪误差比旧 Main/Hard 降低约 `44%-70%`；
+- Main height/pitch 跟踪优于旧 Main；
+- 但 rough/boxes 的 mixed xy 跟踪仍弱于旧模型；
+- Hard boxes rolling fall rate 为 `0.78%`，满足稳定性目标；
+- 当前不作为默认部署模型，保留为 yaw/body-pose 与高难地形候选。
+
+详细评测：
+
+```text
+docs/review/h85d435_rough_retrain_eval_2026-12-16_zh.md
+```
+
 ## 4. 选模原则
 
 不能直接使用最后一个 checkpoint。每个任务都应按固定地形、固定命令、固定 seed 和固定回合长度评测：
@@ -267,3 +297,75 @@ docs/as2w_piperx_h85d435_rough_training_zh.md
 3. 检查四轮接触、最小 Fz 和 penetration。
 4. 比较带 push 的恢复能力。
 5. 最后再考虑训练 reward 和 checkpoint 迭代号。
+
+## 5. 遥操入口
+
+四类模型共用同一套遥操代码，不需要复制 VR/键盘主脚本。统一入口：
+
+```text
+scripts/teleoperation/teleop_as2w_h85d435.py
+```
+
+启动器只切换以下三项：
+
+| 模型 | `--model` | 地形 | 命令限幅 |
+|---|---|---|---|
+| 平地姿态 | `attitude` | 平地 | `vx/vy/wz ±1`，height `0.33-0.45 m`，pitch `±0.35 rad`，roll `0` |
+| 盲楼梯 | `stairs` | 最高难度混合平地/上楼/下楼 | `vx 0-1 m/s`，`vy/wz=0`，机身 height/pitch/roll 固定 |
+| Rough 默认 | `rough` | rough/slope，难度 `0.4-0.6` | 5D：`vx [-0.6,1.0]`、`vy ±0.45`、`wz ±0.75`、height/pitch 课程末值，roll `0` |
+| Rough Hard | `rough-hard` | rough/slope/boxes，最高难度 | 同 Rough 默认 |
+
+任务 ID 与默认部署策略：
+
+| 模型 | 任务 ID | 默认 `exported_deploy/policy.pt` |
+|---|---|---|
+| `attitude` | `AS2W-PiperX-HeadMount-H85D435-Attitude-Teleop-History-v0` | 平地姿态 run `2026-12-01_14-19-30_...` |
+| `stairs` | `AS2W-PiperX-HeadMount-H85D435-Stairs-Teleop-History-v0` | 楼梯 run `2026-12-08_23-47-30_...` |
+| `rough` | `AS2W-PiperX-HeadMount-H85D435-Rough-Teleop-History-v0` | Rough Main run `2026-12-11_20-28-38_...` |
+| `rough-hard` | `AS2W-PiperX-HeadMount-H85D435-Rough-Hard-Teleop-History-v0` | Rough Hard run `2026-12-12_04-45-00_...` |
+
+原有 `AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0` 保留为平地姿态兼容入口。
+四个模型仍共用 `policy_obs 83 + history 10×70 -> action 16` 布局。
+
+查看模型与默认策略是否存在：
+
+```powershell
+python scripts\teleoperation\teleop_as2w_h85d435.py --list-models
+```
+
+启动 VR 遥操：
+
+```powershell
+python scripts\teleoperation\teleop_as2w_h85d435.py `
+  --model attitude --interface vr --num_envs 1
+
+python scripts\teleoperation\teleop_as2w_h85d435.py `
+  --model stairs --interface vr --num_envs 1
+
+python scripts\teleoperation\teleop_as2w_h85d435.py `
+  --model rough --interface vr --num_envs 1
+
+python scripts\teleoperation\teleop_as2w_h85d435.py `
+  --model rough-hard --interface vr --num_envs 1
+```
+
+键盘遥操只需把 `--interface vr` 改成 `--interface keyboard`。其他
+`teleop_m20_piper_*.py` 参数会原样透传，例如：
+
+```powershell
+python scripts\teleoperation\teleop_as2w_h85d435.py `
+  --model rough --interface vr --num_envs 1 `
+  --camera-view free --fisheye-rig four --render-interval 4
+```
+
+临时换 checkpoint 时，`--policy` 必须指向含 `policy_layout.json` 的部署态导出：
+
+```powershell
+python scripts\teleoperation\teleop_as2w_h85d435.py `
+  --model rough --interface vr `
+  --policy logs\rsl_rl\...\exported_deploy\policy.pt
+```
+
+启动器会校验 `kind=history`、`policy_obs_dim=83`、`history_length=10`、
+`history_single_step_dim=70` 和 `action_dim=16`，避免把训练态 `model_*.pt`
+或布局不匹配的策略误用于遥操。只查看最终子进程命令可加 `--print-command`。

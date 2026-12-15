@@ -550,3 +550,41 @@ log: logs/remote/hard_635.log
 首批 iteration 实测约 `4.2 s/iteration`，预计 `2026-12-16 03:00` 左右完成。
 Main 预计 `04:40` 完成，两台训练完成后统一做 Easy/Main/Hard 固定命令评测和
 地形录像。
+
+### 远程训练与评测结果（2026-12-16）
+
+远程训练已完成：
+
+```text
+Main final:
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/
+2026-12-15_22-12-04_remote_main_cont_from1300_5700/model_5699.pt
+
+Hard final:
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/
+2026-12-15_22-23-14_remote_hard_from_main100_4000/model_3999.pt
+```
+
+训练日志最终状态：
+
+- Main：所有地形 rolling fall rate 为 `0`，mean reward 约 `56.3`；
+- Hard：boxes rolling fall rate `0.78%`，其余地形 `0`，mean reward 约 `47.0`；
+- Hard terrain levels：flat `5.90`、random rough `5.88`、up slope `5.72`、
+  down slope `6.25`、boxes `6.46`。
+
+固定 mixed 5D 对比：
+
+| 地形 | New Main | Old Main | New Hard | Old Hard |
+|---|---:|---:|---:|---:|
+| Flat | `0.0444 / 0.0895` | `0.0457 / 0.1721` | `0.0521 / 0.1020` | `0.0558 / 0.2946` |
+| Random rough | `0.0848 / 0.1250` | `0.0674 / 0.2381` | `0.0841 / 0.1445` | `0.0794 / 0.3159` |
+| Up slope | `0.0716 / 0.0984` | `0.0645 / 0.2048` | `0.1003 / 0.1058` | `0.0799 / 0.3512` |
+| Down slope | `0.0589 / 0.1214` | `0.0689 / 0.2944` | `0.0843 / 0.1371` | `0.0868 / 0.3258` |
+| Boxes | `0.2461 / 0.1915` | `0.1465 / 0.3398` | `0.2742 / 0.2044` | `0.1920 / 0.4538` |
+
+结论：
+
+- 新 Main/Hard 的 yaw 跟踪改善明显；
+- 新 Main 的 body height/pitch 误差小于旧 Main；
+- 但 new Main 在 rough/boxes、new Hard 在 up slope/boxes 上的 mixed xy 误差更高；
+- 因此暂不替换默认部署模型，新模型作为 yaw/body-pose 和高难地形稳定性候选。
