@@ -103,3 +103,90 @@ class AS2WPiperXH85D435RoughHardPPORunnerCfg(AS2WPiperXH85D435RoughPPORunnerCfg)
         self.policy.max_noise_std = 0.45
         self.algorithm.learning_rate = 1.0e-4
         self.algorithm.constraint_coef_schedule = (0.10, 0.10, 0, 4000)
+
+
+@configclass
+class AS2WPiperXH85D435RoughAxisPPORunnerCfg(AS2WPiperXH85D435RoughPPORunnerCfg):
+    """Short pure-axis fine-tune from the selected Main rough checkpoint."""
+
+    max_iterations = 3000
+    save_interval = 100
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.policy.init_noise_std = 0.20
+        self.policy.max_noise_std = 0.40
+        self.algorithm.learning_rate = 1.0e-4
+        self.algorithm.constraint_coef_schedule = (0.10, 0.10, 0, 3000)
+
+
+@configclass
+class AS2WPiperXH85D435RoughHardAxisPPORunnerCfg(AS2WPiperXH85D435RoughAxisPPORunnerCfg):
+    """Pure-axis hardening from the Main pure-axis fine-tune."""
+
+    max_iterations = 2000
+    save_interval = 100
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.policy.init_noise_std = 0.15
+        self.policy.max_noise_std = 0.35
+        self.algorithm.learning_rate = 8.0e-5
+        self.algorithm.constraint_coef_schedule = (0.10, 0.10, 0, 2000)
+
+
+@configclass
+class AS2WPiperXH85D435RoughRetrainEasyPPORunnerCfg(AS2WPiperXH85D435RoughWarmupPPORunnerCfg):
+    """Rough rehab from the flat full-attitude checkpoint."""
+
+    max_iterations = 2000
+    save_interval = 100
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.policy.init_noise_std = 0.20
+        self.policy.max_noise_std = 0.40
+        self.algorithm.learning_rate = 1.0e-4
+        self.algorithm.constraint_coef_schedule = (0.0, 0.05, 0, 2000)
+
+
+@configclass
+class AS2WPiperXH85D435RoughRetrainPPORunnerCfg(AS2WPiperXH85D435RoughRetrainEasyPPORunnerCfg):
+    """Main rough run with mixed 5D command sampling and higher yaw reward."""
+
+    max_iterations = 10000
+    save_interval = 100
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.algorithm.constraint_coef_schedule = (0.05, 0.10, 0, 10000)
+
+
+@configclass
+class AS2WPiperXH85D435RoughRetrainHardPPORunnerCfg(AS2WPiperXH85D435RoughRetrainPPORunnerCfg):
+    """Hard rough/slope/boxes run from the retrained Main checkpoint."""
+
+    max_iterations = 4000
+    save_interval = 100
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.policy.init_noise_std = 0.15
+        self.policy.max_noise_std = 0.35
+        self.algorithm.learning_rate = 8.0e-5
+        self.algorithm.constraint_coef_schedule = (0.10, 0.10, 0, 4000)
+
+
+@configclass
+class AS2WPiperXH85D435RoughRetrainMainContinuationPPORunnerCfg(
+    AS2WPiperXH85D435RoughRetrainPPORunnerCfg
+):
+    """Finish the interrupted Main run from model_3000 with reconstructed state."""
+
+    max_iterations = 7000
+    save_interval = 100
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.algorithm.learning_rate = 1.0e-4
+        self.algorithm.constraint_coef_schedule = (0.065, 0.10, 0, 7000)

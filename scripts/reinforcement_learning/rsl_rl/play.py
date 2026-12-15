@@ -43,6 +43,32 @@ parser.add_argument("--seed", type=int, default=None, help="Seed used for the en
 parser.add_argument("--real-time", action="store_true", default=False, help="Run in real-time, if possible.")
 parser.add_argument("--keyboard", action="store_true", default=False, help="Whether to use keyboard.")
 parser.add_argument("--camera-follow", action="store_true", default=False, help="Keep the recorded viewport on env 0.")
+parser.add_argument(
+    "--terrain-type",
+    default=None,
+    help="Record only one generated sub-terrain, e.g. flat, random_rough, hf_pyramid_slope.",
+)
+parser.add_argument(
+    "--difficulty-range",
+    default=None,
+    help="Override terrain difficulty as 'low,high', e.g. '0.6,0.6'.",
+)
+parser.add_argument(
+    "--center-reset",
+    action="store_true",
+    default=False,
+    help="Reset env 0 at the terrain center with zero roll, pitch and yaw.",
+)
+parser.add_argument(
+    "--fixed-command",
+    default=None,
+    help="Fixed command 'vx,vy,wz' or 'vx,vy,wz,height,pitch'.",
+)
+parser.add_argument(
+    "--video-folder",
+    default=None,
+    help="Override the output folder for --video.",
+)
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
@@ -86,6 +112,76 @@ from rl_utils import camera_follow
 import rl_training.tasks  # noqa: F401
 
 
+def _parse_fixed_command(spec: str) -> tuple[float, float, float, float | None, float | None]:
+    values = [float(value) for value in spec.split(",")]
+    if len(values) == 3:
+        return values[0], values[1], values[2], None, None
+    if len(values) == 5:
+        return values[0], values[1], values[2], values[3], values[4]
+    raise ValueError("--fixed-command must contain 3 or 5 comma-separated values.")
+
+
+def _configure_recording_scene(env_cfg, args) -> None:
+    """Pin terrain, reset pose and commands for deterministic terrain clips."""
+    generator = env_cfg.scene.terrain.terrain_generator
+    if args.terrain_type is not None:
+        if generator is None:
+            raise ValueError("--terrain-type requires a generated terrain task.")
+        if args.terrain_type not in generator.sub_terrains:
+            raise ValueError(
+                f"terrain {args.terrain_type!r} not found; available="
+                f"{list(generator.sub_terrains.keys())}"
+            )
+        selected = generator.sub_terrains[args.terrain_type]
+        selected.proportion = 1.0
+        generator.sub_terrains = {args.terrain_type: selected}
+        generator.num_rows = 1
+        generator.num_cols = 1
+        generator.curriculum = False
+
+    if args.difficulty_range is not None:
+        low, high = (float(value) for value in args.difficulty_range.split(","))
+        if not 0.0 <= low <= high <= 1.0:
+            raise ValueError("--difficulty-range must satisfy 0 <= low <= high <= 1.")
+        generator.difficulty_range = (low, high)
+
+    if args.center_reset:
+        reset_term = getattr(env_cfg.events, "randomize_reset_base", None)
+        if reset_term is None:
+            raise ValueError("--center-reset requires randomize_reset_base.")
+        pose_range = reset_term.params["pose_range"]
+        for key in ("x", "y", "z", "roll", "pitch", "yaw"):
+            pose_range[key] = (0.0, 0.0)
+        velocity_range = reset_term.params.get("velocity_range")
+        if velocity_range is not None:
+            for key in tuple(velocity_range):
+                velocity_range[key] = (0.0, 0.0)
+
+    if args.fixed_command is not None:
+        vx, vy, wz, height, pitch = _parse_fixed_command(args.fixed_command)
+        velocity_cfg = env_cfg.commands.base_velocity
+        velocity_cfg.ranges.lin_vel_x = (vx, vx)
+        velocity_cfg.ranges.lin_vel_y = (vy, vy)
+        velocity_cfg.ranges.ang_vel_z = (wz, wz)
+        velocity_cfg.heading_command = False
+        velocity_cfg.rel_standing_envs = 0.0
+        velocity_cfg.rel_heading_envs = 0.0
+        for name in (
+            "rel_zero_cmd_envs",
+            "rel_only_lin_x_envs",
+            "rel_only_lin_y_envs",
+            "rel_only_ang_z_envs",
+        ):
+            if hasattr(velocity_cfg, name):
+                setattr(velocity_cfg, name, 0.0)
+        if height is not None and pitch is not None:
+            body_cfg = env_cfg.commands.body_pose
+            body_cfg.height_range = (height, height)
+            body_cfg.pitch_range = (pitch, pitch)
+            body_cfg.roll_range = (0.0, 0.0)
+            body_cfg.rel_default_pose_envs = 0.0
+
+
 @hydra_task_config(args_cli.task, args_cli.agent)
 def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     """Play with RSL-RL agent."""
@@ -106,6 +202,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env_cfg.scene.terrain.terrain_generator.num_rows = 5
         env_cfg.scene.terrain.terrain_generator.num_cols = 5
         env_cfg.scene.terrain.terrain_generator.curriculum = False
+    _configure_recording_scene(env_cfg, args_cli)
 
     # disable randomization for play
     env_cfg.observations.policy.enable_corruption = False
@@ -173,12 +270,18 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     # wrap for video recording
     if args_cli.video:
+        video_folder = (
+            os.path.abspath(args_cli.video_folder)
+            if args_cli.video_folder
+            else os.path.join(log_dir, "videos", "play")
+        )
         video_kwargs = {
-            "video_folder": os.path.join(log_dir, "videos", "play"),
+            "video_folder": video_folder,
             "step_trigger": lambda step: step == 0,
             "video_length": args_cli.video_length,
             "disable_logger": True,
         }
+        os.makedirs(video_folder, exist_ok=True)
         print("[INFO] Recording videos during training.")
         print_dict(video_kwargs, nesting=4)
         env = gym.wrappers.RecordVideo(env, **video_kwargs)
@@ -230,6 +333,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # reset environment
     
     obs = env.get_observations()
+    if args_cli.video or args_cli.camera_follow:
+        camera_follow(env)
     
     timestep = 0
     root_heights: list[float] = []
@@ -293,7 +398,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         if args_cli.max_steps and timestep >= args_cli.max_steps:
             break
 
-        if args_cli.keyboard or args_cli.camera_follow:
+        if args_cli.keyboard or args_cli.camera_follow or args_cli.video:
             camera_follow(env)
 
         # time delay for real-time evaluation

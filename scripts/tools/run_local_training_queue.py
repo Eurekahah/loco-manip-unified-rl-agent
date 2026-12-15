@@ -117,6 +117,66 @@ TASKS = {
         ),
         "reset_iteration": False,
     },
+    "h85d435_rough_axis": {
+        "task": "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Axis-v0",
+        "run": "local_h85d435_rough_axis_3000",
+        "experiment": "history_anchor_as2w_piperx_headmount_h85d435_rough",
+        "iterations": 3000,
+        "resume_checkpoint": (
+            "logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/"
+            "2026-12-11_20-28-38_local_h85d435_rough_main_resume3_10000/model_9999.pt"
+        ),
+        "reset_iteration": True,
+    },
+    "h85d435_rough_hard_axis": {
+        "task": "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Hard-Axis-v0",
+        "run": "local_h85d435_rough_hard_axis_2000",
+        "experiment": "history_anchor_as2w_piperx_headmount_h85d435_rough",
+        "iterations": 2000,
+        "resume_from_previous": "h85d435_rough_axis",
+        "reset_iteration": True,
+    },
+    "h85d435_rough_retrain_easy": {
+        "task": "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-Easy-v0",
+        "run": "local_h85d435_rough_retrain_easy_2000",
+        "experiment": "history_anchor_as2w_piperx_headmount_h85d435_rough",
+        "iterations": 2000,
+        "resume_checkpoint": (
+            "logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435/"
+            "2026-12-01_14-19-30_local_headmount_h85d435_attitude_20k/model_19999.pt"
+        ),
+        "reset_iteration": True,
+    },
+    "h85d435_rough_retrain_main": {
+        "task": "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-v0",
+        "run": "local_h85d435_rough_retrain_main_10000",
+        "experiment": "history_anchor_as2w_piperx_headmount_h85d435_rough",
+        "iterations": 10000,
+        "resume_from_previous": "h85d435_rough_retrain_easy",
+        "reset_iteration": True,
+    },
+    "h85d435_rough_retrain_main_continuation": {
+        "task": (
+            "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-"
+            "Rough-Retrain-Main-Continuation-v0"
+        ),
+        "run": "local_h85d435_rough_retrain_main_continuation_7000",
+        "experiment": "history_anchor_as2w_piperx_headmount_h85d435_rough",
+        "iterations": 7000,
+        "resume_checkpoint": (
+            "logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/"
+            "2026-12-14_18-39-01_local_h85d435_rough_retrain_main_10000/model_3000.pt"
+        ),
+        "reset_iteration": True,
+    },
+    "h85d435_rough_retrain_hard": {
+        "task": "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-Hard-v0",
+        "run": "local_h85d435_rough_retrain_hard_4000",
+        "experiment": "history_anchor_as2w_piperx_headmount_h85d435_rough",
+        "iterations": 4000,
+        "resume_from_previous": "h85d435_rough_retrain_main_continuation",
+        "reset_iteration": True,
+    },
 }
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -476,7 +536,10 @@ def parse_args() -> argparse.Namespace:
             "comma separated subset of: rigid,flex,h85d435_attitude,"
             "h85d435_stairs_easy,h85d435_stairs,h85d435_stairs_long_mix,"
             "h85d435_rough_rehab,h85d435_rough_main,h85d435_rough_hard,"
-            "h85d435_rough_main_resume,h85d435_rough_hard_resume"
+            "h85d435_rough_main_resume,h85d435_rough_hard_resume,"
+            "h85d435_rough_axis,h85d435_rough_hard_axis,"
+            "h85d435_rough_retrain_easy,h85d435_rough_retrain_main,"
+            "h85d435_rough_retrain_main_continuation,h85d435_rough_retrain_hard"
         ),
     )
     parser.add_argument("--num-envs", type=int, default=4096)

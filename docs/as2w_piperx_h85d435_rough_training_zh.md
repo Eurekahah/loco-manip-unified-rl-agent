@@ -103,6 +103,115 @@ Main:  p_l 0.34~0.50, p_pitch -0.55~0.15, p_yaw ±0.85, T_traj 1.0~2.0 s
 Hard:  完整 ee_workspace, T_traj 0.6~1.5 s
 ```
 
+## 纯轴速度微调
+
+### 为什么原 rough 训练没有启用纯轴采样
+
+这不是针对 H85D435 rough 的消融结论，也没有文档记录“纯轴采样会导致训练变差”。
+原因是配置迁移时刻意保持了来源训练任务的命令分布：
+
+1. `3dae6ae` 新增 HeadMount 低层任务时，声明控制、观测、奖励和课程与
+   `AS2W-PiperX` 保持一致。对应
+   `as2w_piperx_headmount/low_level/commands.py` 明确写了：
+   `base_velocity` 不启用分层采样，`rel_zero_cmd_envs` 等保持默认 0。
+2. `docs/as2w_piperx_low_level_rl_handoff_zh.md` 的 §9.4 和风险项 9
+   进一步说明：Anchor 使用的 `FlatEnvWBCConfigV4` 没有启用 M20 的
+   `0.20/0.15/0.15/0.15` 分层采样，因此新配置不要照抄。
+3. M20 的纯轴采样是在 `1e3727b` 中加入的，比例为
+   `20% zero + 15% vx + 15% vy + 15% yaw + 35% uniform`。
+   H85D435 rough 后来直接继承了 AS2W 的无分层采样默认值，所以纯轴样本一直是 0。
+
+结论：此前是“保持旧 checkpoint 的训练分布和迁移一致性”，不是验证后否决。
+现有 rough 配置中唯一的零速覆盖仍是 `rel_standing_envs=0.05 -> 0.10`。
+
+### 新增任务
+
+新增两个不改动原 rough 基线的微调任务：
+
+| 任务 | 地形 | 用途 |
+|---|---|---|
+| `History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Axis-v0` | Main rough/slope | 从 Main `model_9999.pt` 热启动，专训纯轴命令 |
+| `History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Hard-Axis-v0` | Hard rough/slope/boxes | 从 Main Axis 结果继续硬化 |
+
+配置位置：
+
+```text
+source/rl_training/rl_training/tasks/manager_based/locomotion/velocity/config/
+  wheeled/as2w_piperx_headmount_h85d435/low_level/rough_env_cfg.py
+```
+
+命令采样比例：
+
+```text
+zero      20%
+pure vx   15%
+pure vy   15%
+pure yaw  15%
+uniform   35%
+```
+
+速度范围在环境创建前固定为课程终值：
+
+```text
+vx [-0.6, 1.0] m/s
+vy [-0.45, 0.45] m/s
+wz [-0.75, 0.75] rad/s
+```
+
+这一点很重要：命令生成器会在初始化时缓存专项采样使用的完整范围。如果保留速度
+课程，纯轴样本会从 Stage 1 的 `vy ±0.15 / wz ±0.25` 采样，达不到终值覆盖。
+因此 Axis 任务从第一步起就使用 Stage 3 范围，并关闭速度、body pose 和 EE 课程。
+
+### 训练命令
+
+Main Axis 微调：
+
+```powershell
+conda run --no-capture-output -n env_isaac_lab python scripts\reinforcement_learning\rsl_rl\train.py `
+  --task History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Axis-v0 `
+  --num_envs 4096 --max_iterations 3000 --seed 42 --headless `
+  --resume --reset_iteration `
+  --checkpoint "logs\rsl_rl\history_anchor_as2w_piperx_headmount_h85d435_rough\2026-12-11_20-28-38_local_h85d435_rough_main_resume3_10000\model_9999.pt" `
+  --run_name local_h85d435_rough_axis_3000
+```
+
+Hard Axis 硬化：
+
+```powershell
+conda run --no-capture-output -n env_isaac_lab python scripts\reinforcement_learning\rsl_rl\train.py `
+  --task History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Hard-Axis-v0 `
+  --num_envs 4096 --max_iterations 2000 --seed 42 --headless `
+  --resume --reset_iteration `
+  --checkpoint "logs\rsl_rl\history_anchor_as2w_piperx_headmount_h85d435_rough\<axis_run>\model_2999.pt" `
+  --run_name local_h85d435_rough_hard_axis_2000
+```
+
+也可以使用训练队列：
+
+```powershell
+python scripts\tools\run_local_training_queue.py `
+  --tasks h85d435_rough_axis,h85d435_rough_hard_axis `
+  --num-envs 4096 --seed 42 --milestone 500
+```
+
+### 训练前检查
+
+先用 64 env 检查实际采样分布：
+
+```powershell
+conda run --no-capture-output -n env_isaac_lab python scripts\reinforcement_learning\rsl_rl\probe_command_sampling.py `
+  --task History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Axis-v0 `
+  --num_envs 64 --headless
+```
+
+通过标准：
+
+- `zero/vx/vy/yaw/uniform` 比例约为 `0.20/0.15/0.15/0.15/0.35`；
+- pure `vx` 的 `vy=wz=0`；
+- pure `vy` 的 `vx=wz=0`；
+- pure `wz` 的 `vx=vy=0`；
+- 专项样本速度绝对值不低于 `min_command_lin_xy=0.1`。
+
 ## 训练队列
 
 ```powershell
@@ -195,3 +304,175 @@ boxes                3.52%
 <run>/exported_deploy/policy.onnx
 <run>/exported_deploy/policy_layout.json
 ```
+
+## 纯轴训练结果（2026-12-14）
+
+训练完成：
+
+```text
+Rough Axis:
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/
+2026-12-13_21-46-26_local_h85d435_rough_axis_3000/model_2999.pt
+
+Rough Hard Axis:
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/
+2026-12-14_04-37-02_local_h85d435_rough_hard_axis_2000/model_1999.pt
+```
+
+评测口径：16 env、300 steps/档、warmup 100、seed 42、`--no_push`、
+`--arm-mode static`、`--stair_metrics`。表中每格为
+`error_vel_xy / error_vel_yaw`。
+
+Main 对比：
+
+| 命令 | Main `model_9999` | Axis `model_2999` | 结果 |
+|---|---|---|---|
+| zero | `0.0104 / 0.0108` | `0.0050 / 0.0057` | 零命令漂移明显下降 |
+| pure vx `+0.3` | `0.0607 / 0.1549` | `0.0744 / 0.1608` | 略退化 |
+| pure vy `+0.3` | `0.1294 / 0.3306` | `0.0973 / 0.4092` | 线速度改善，但 yaw 误差升高，并出现 1 次倾角终止 |
+| pure wz `+0.4` | `0.0143 / 0.4016` | `0.0083 / 0.4032` | 横向漂移下降，但 yaw 跟踪没有改善 |
+| mixed 5D | `0.0751 / 0.2701` | `0.0894 / 0.3019` | 两项均略退化 |
+
+Hard 对比：
+
+| 命令 | Hard `model_3999` | Hard Axis `model_1999` | 结果 |
+|---|---|---|---|
+| zero | `0.0491 / 0.0220` | `0.0158 / 0.0161` | 明显改善 |
+| pure vx `+0.3` | `0.0962 / 0.2215` | `0.1109 / 0.2060` | xy 略退化，yaw 略改善 |
+| pure vy `+0.3` | `0.1703 / 0.4243` | `0.1540 / 0.4573` | xy 改善，yaw 退化 |
+| pure wz `+0.4` | `0.0572 / 0.4082` | `0.0208 / 0.4034` | 横向漂移明显下降，yaw 基本不变 |
+| mixed 5D | `0.1582 / 0.4732` | `0.1623 / 0.4515` | xy 基本持平，yaw 略改善 |
+
+结论：
+
+1. 纯轴采样确实改善了零命令静止、pure vy 的横向速度跟踪，以及 pure wz 下的横向漂移。
+2. 纯 `wz` 的角速度跟踪没有实质改善，两个 Axis 模型的 yaw 误差仍约 `0.40 rad/s`。
+3. 主要原因是训练中 `track_lin_vel_xy_exp` 权重为 `2.0`，而
+   `track_ang_vel_z_exp` 只有 `0.15`。即使纯 yaw 样本占 15%，角速度奖励仍显著弱于线速度奖励。
+4. Main Axis 在 pure vy 下出现 1 次倾角终止，不建议替代原 Main 作为通用默认模型。
+5. 当前建议：通用混合命令继续使用原 Main `model_9999`；需要零命令和纯横向稳定性的 Hard
+   场景可评估 Hard Axis `model_1999`。pure yaw 需要下一轮提高 yaw 奖励权重后再训练。
+
+## Rough 全姿态重训（2026-12-14 启动）
+
+任务：
+
+```text
+History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-Easy-v0
+History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-v0
+History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-Hard-v0
+```
+
+与旧 rough 链路的关键差异：
+
+- 从平地全姿态 checkpoint 热启动，不使用楼梯、Axis 或 Hard Axis checkpoint；
+- 从第一步使用完整 5D 命令范围，阶段间只热启动权重，不恢复旧课程状态；
+- Easy 保持 standing 10%，不启用纯轴采样；
+- Main/Hard 使用 `zero/vx/vy/yaw/uniform = 10/10/10/10/60%`；
+- `track_ang_vel_z_exp` 从 `0.15` 提高到 `0.5`；
+- 扰动由滚动终止率自适应：200 episode / 4000 step 窗口、1%-3% 目标带、
+  1500 step 冷却、快速下降和缓慢上升，最低 `0.10x`。
+
+训练队列：
+
+```powershell
+python scripts\tools\run_local_training_queue.py `
+  --tasks h85d435_rough_retrain_easy,h85d435_rough_retrain_main,h85d435_rough_retrain_hard `
+  --num-envs 4096 --seed 42 --milestone 100
+```
+
+启动状态：
+
+```text
+2026-12-14 14:20:13 Asia/Shanghai
+queue log: logs/queue/formal_rough_retrain_20261214_142013.out.log
+status:    logs/queue/status.json
+```
+
+启动后首批 iteration 实测约 `7.67 s/iteration`，预计三阶段共 16000
+iterations 在 `2026-12-15 00:25-00:35` 完成。训练完成后按固定
+`zero / ±vx / ±vy / ±wz / mixed 5D` 命令评测，并补充 Main/Hard
+候选与现有基线的分地形对比。
+
+### Main 异常退出与 Continuation
+
+Easy 于 `2026-12-14 18:38` 完成：
+
+```text
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/
+2026-12-14_14-20-41_local_h85d435_rough_retrain_easy_2000/model_1999.pt
+```
+
+Main 在 `2026-12-15 01:51`、iteration `3006/10000` 时因 Isaac PhysX
+后端异常退出：
+
+```text
+Exception: Failed to set DOF stiffnesses in backend
+```
+
+退出前没有 NaN、显存超限或策略异常，最后有效 checkpoint 为：
+
+```text
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/
+2026-12-14_18-39-01_local_h85d435_rough_retrain_main_10000/model_3000.pt
+```
+
+为遵守课程连续性，没有直接 resume 原 run，而是新增：
+
+```text
+History-Adaptation-AS2W-PiperX-HeadMount-H85D435-
+Rough-Retrain-Main-Continuation-v0
+```
+
+该任务显式恢复：
+
+- 完整 5D 命令范围；
+- 所有 env 初始 terrain level 6；
+- 扰动 scale `1.00x`；
+- 从 Main `model_3000.pt` 热启动；
+- 训练 7000 iterations，对应原计划剩余部分。
+
+Continuation 于 `2026-12-15 18:48` 启动，4096 env、seed 42，首批实测约
+`8.6 s/iteration`，预计 `2026-12-16 11:30` 左右完成。一次性评测触发器设在
+`2026-12-16 12:30`，届时优先评测 Easy/Main，达标后录制五类地形 MP4，再从
+Main continuation 最终 checkpoint 新建 Hard run。
+
+### Easy 与楼梯模型地形录像（2026-12-15）
+
+录像使用 `play.py` 的固定地形模式：
+
+- 每次只保留一个 sub-terrain，关闭地形课程；
+- reset 位置固定在地形中心，`x/y/z/roll/pitch/yaw = 0`；
+- 关闭随机 push 和 reset 速度；
+- Easy 固定命令 `vx=0.4 m/s, vy=0, wz=0, height=0.40 m, pitch=0`；
+- 楼梯模型固定命令 `vx=0.3 m/s, vy=0, wz=0`；
+- seed 42、1 env、1280x720、Easy 300 steps、楼梯 350 steps。
+
+Easy checkpoint：
+
+```text
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/
+2026-12-14_14-20-41_local_h85d435_rough_retrain_easy_2000/model_1999.pt
+```
+
+楼梯 checkpoint：
+
+```text
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_stairs/
+2026-12-08_23-47-30_local_h85d435_stairs_long_mix_10500/model_3000.pt
+```
+
+输出：
+
+```text
+logs/eval/rough_retrain/videos/easy_flat.mp4
+logs/eval/rough_retrain/videos/easy_random_rough.mp4
+logs/eval/rough_retrain/videos/easy_up_slope.mp4
+logs/eval/rough_retrain/videos/easy_down_slope.mp4
+logs/eval/rough_retrain/videos/stairs_up.mp4
+logs/eval/rough_retrain/videos/stairs_down.mp4
+```
+
+抽帧核验：Easy 四类地形均正确显示；上坡 root height 约 `0.68-0.92 m`，
+下坡约 `-0.07-0.05 m`；Easy 和楼梯录像均无终止。楼梯 up/down 片段可见机器人
+逐级爬升和下降。

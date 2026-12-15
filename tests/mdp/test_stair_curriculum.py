@@ -7,6 +7,7 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
 import torch
 
 
@@ -101,12 +102,37 @@ class _Terminations:
         self.terminated = torch.zeros(n, dtype=torch.bool)
 
 
+class _EventManager:
+    def __init__(self):
+        self.active_terms = {"interval": ["randomize_push_robot"]}
+        self.term_cfg = types.SimpleNamespace(
+            params={
+                "velocity_range": {
+                    "x": (-0.6, 0.6),
+                    "y": (-0.3, 0.3),
+                    "yaw": (-0.25, 0.25),
+                }
+            }
+        )
+        self.set_calls = 0
+
+    def get_term_cfg(self, name):
+        assert name == "randomize_push_robot"
+        return self.term_cfg
+
+    def set_term_cfg(self, name, cfg):
+        assert name == "randomize_push_robot"
+        self.term_cfg = cfg
+        self.set_calls += 1
+
+
 class _Env:
     def __init__(self, n: int):
         self.device = torch.device("cpu")
         self.scene = _Scene(n)
         self.command_manager = _Commands(n)
         self.termination_manager = _Terminations(n)
+        self.event_manager = _EventManager()
         self.max_episode_length_s = 20.0
         self.common_step_counter = 1
 
@@ -235,3 +261,187 @@ def test_initial_reset_does_not_change_levels():
     module.stair_terrain_levels_fall_gated(env, torch.tensor([0, 1]), promotion_distance=1.6)
     assert env.scene.terrain.last_move_up is None
     assert env.scene.terrain.last_move_down is None
+
+
+_DISTURBANCE_SPEC = [
+    {
+        "term": "randomize_push_robot",
+        "param": "velocity_range",
+        "base": {
+            "x": (-0.6, 0.6),
+            "y": (-0.3, 0.3),
+            "yaw": (-0.25, 0.25),
+        },
+    }
+]
+
+
+def _disturbance_env(module, n: int = 200):
+    env = _Env(n)
+    env.common_step_counter = 0
+    module.disturbance_levels_fall_gated(
+        env,
+        torch.arange(n),
+        _DISTURBANCE_SPEC,
+        window_episodes=n,
+        window_steps=4000,
+        cooldown_steps=1500,
+    )
+    env.common_step_counter = 1
+    env.scene.robot.data.root_pos_w[:, 0] = 0.8
+    return env
+
+
+def test_disturbance_decreases_quickly_on_high_fall_rate():
+    module = _module()
+    env = _disturbance_env(module)
+    env.termination_manager.terminated[:] = True
+    env.common_step_counter = 1600
+
+    out = module.disturbance_levels_fall_gated(
+        env,
+        torch.arange(env.scene.robot.data.root_pos_w.shape[0]),
+        _DISTURBANCE_SPEC,
+        window_episodes=200,
+        window_steps=4000,
+        cooldown_steps=1500,
+    )
+
+    assert float(out["disturbance_scale"]) == pytest.approx(0.17)
+    assert float(out["rolling_fall_rate"]) == pytest.approx(1.0)
+    assert env.event_manager.term_cfg.params["velocity_range"]["x"] == pytest.approx((-0.102, 0.102))
+
+
+def test_disturbance_increases_slowly_with_progress_and_low_fall_rate():
+    module = _module()
+    env = _disturbance_env(module)
+    env.common_step_counter = 1600
+
+    out = module.disturbance_levels_fall_gated(
+        env,
+        torch.arange(env.scene.robot.data.root_pos_w.shape[0]),
+        _DISTURBANCE_SPEC,
+        window_episodes=200,
+        window_steps=4000,
+        cooldown_steps=1500,
+    )
+
+    assert float(out["disturbance_scale"]) == pytest.approx(0.22)
+    assert float(out["mean_moving_distance_m"]) == pytest.approx(0.8)
+
+
+def test_disturbance_holds_inside_hysteresis_band():
+    module = _module()
+    env = _disturbance_env(module)
+    env.termination_manager.terminated[:4] = True
+    env.common_step_counter = 1600
+
+    out = module.disturbance_levels_fall_gated(
+        env,
+        torch.arange(env.scene.robot.data.root_pos_w.shape[0]),
+        _DISTURBANCE_SPEC,
+        window_episodes=200,
+        window_steps=4000,
+        cooldown_steps=1500,
+    )
+
+    assert float(out["disturbance_scale"]) == pytest.approx(0.20)
+    assert float(out["rolling_fall_rate"]) == pytest.approx(0.02)
+
+
+def test_disturbance_requires_progress_before_increase():
+    module = _module()
+    env = _disturbance_env(module)
+    env.scene.robot.data.root_pos_w[:, 0] = 0.1
+    env.common_step_counter = 1600
+
+    out = module.disturbance_levels_fall_gated(
+        env,
+        torch.arange(env.scene.robot.data.root_pos_w.shape[0]),
+        _DISTURBANCE_SPEC,
+        window_episodes=200,
+        window_steps=4000,
+        cooldown_steps=1500,
+    )
+
+    assert float(out["disturbance_scale"]) == pytest.approx(0.20)
+
+
+def test_disturbance_scale_is_clamped():
+    module = _module()
+    env = _Env(200)
+    env.common_step_counter = 0
+    module.disturbance_levels_fall_gated(
+        env,
+        torch.arange(200),
+        _DISTURBANCE_SPEC,
+        initial_scale=0.10,
+        window_episodes=200,
+        window_steps=4000,
+        cooldown_steps=1500,
+    )
+    env.scene.robot.data.root_pos_w[:, 0] = 0.8
+    env.termination_manager.terminated[:] = True
+    env.common_step_counter = 1600
+    low = module.disturbance_levels_fall_gated(
+        env,
+        torch.arange(200),
+        _DISTURBANCE_SPEC,
+        initial_scale=0.10,
+        window_episodes=200,
+        window_steps=4000,
+        cooldown_steps=1500,
+    )
+    assert float(low["disturbance_scale"]) == pytest.approx(0.10)
+
+    env = _Env(200)
+    env.common_step_counter = 0
+    module.disturbance_levels_fall_gated(
+        env,
+        torch.arange(200),
+        _DISTURBANCE_SPEC,
+        initial_scale=0.99,
+        window_episodes=200,
+        window_steps=4000,
+        cooldown_steps=1500,
+    )
+    env.scene.robot.data.root_pos_w[:, 0] = 0.8
+    env.common_step_counter = 1600
+    high = module.disturbance_levels_fall_gated(
+        env,
+        torch.arange(200),
+        _DISTURBANCE_SPEC,
+        initial_scale=0.99,
+        window_episodes=200,
+        window_steps=4000,
+        cooldown_steps=1500,
+    )
+    assert float(high["disturbance_scale"]) == pytest.approx(1.0)
+
+
+def test_disturbance_cooldown_blocks_repeated_adjustment():
+    module = _module()
+    env = _disturbance_env(module)
+    env.termination_manager.terminated[:] = True
+    env.common_step_counter = 1600
+    first = module.disturbance_levels_fall_gated(
+        env,
+        torch.arange(200),
+        _DISTURBANCE_SPEC,
+        window_episodes=200,
+        window_steps=4000,
+        cooldown_steps=1500,
+    )
+    env.termination_manager.terminated[:] = False
+    env.common_step_counter = 1700
+    second = module.disturbance_levels_fall_gated(
+        env,
+        torch.arange(200),
+        _DISTURBANCE_SPEC,
+        window_episodes=200,
+        window_steps=4000,
+        cooldown_steps=1500,
+    )
+
+    assert float(first["disturbance_scale"]) == pytest.approx(0.17)
+    assert float(second["disturbance_scale"]) == pytest.approx(0.17)

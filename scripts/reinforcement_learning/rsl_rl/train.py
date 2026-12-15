@@ -151,6 +151,20 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
 
+    initial_terrain_level = getattr(env_cfg, "initial_terrain_level", None)
+    if initial_terrain_level is not None:
+        terrain = env.unwrapped.scene.terrain
+        if terrain.cfg.terrain_type != "generator":
+            raise ValueError("initial_terrain_level requires a generated terrain task.")
+        env_ids = torch.arange(env.unwrapped.num_envs, device=env.unwrapped.device)
+        terrain.terrain_levels[env_ids] = int(initial_terrain_level)
+        no_moves = torch.zeros_like(env_ids, dtype=torch.bool)
+        terrain.update_env_origins(env_ids, no_moves, no_moves)
+        print(
+            f"[INFO]: Initialized terrain levels to {int(initial_terrain_level)} "
+            f"for continuation task."
+        )
+
     # convert to single-agent instance if required by the RL algorithm
     if isinstance(env.unwrapped, DirectMARLEnv):
         env = multi_agent_to_single_agent(env)

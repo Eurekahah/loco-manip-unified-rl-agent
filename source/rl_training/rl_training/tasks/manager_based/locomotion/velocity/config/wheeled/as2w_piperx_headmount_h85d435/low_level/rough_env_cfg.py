@@ -39,6 +39,9 @@ from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_pip
     H85D435StairTerminationsCfg,
     _H85D435StairBaseEnvCfg,
 )
+from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_piperx.low_level.stair_curriculum import (
+    disturbance_levels_fall_gated,
+)
 
 
 _PROFILE = AS2W_PIPERX_PROFILE
@@ -224,6 +227,17 @@ class H85D435RoughRewardsCfg(H85D435StairRewardsCfg):
 
 
 @configclass
+class H85D435RoughRetrainRewardsCfg(H85D435RoughRewardsCfg):
+    """Rough rewards with the first isolated yaw-weight correction."""
+
+    track_ang_vel_z_exp = RewTerm(
+        func=mdp.track_ang_vel_z_exp,
+        weight=0.5,
+        params={"command_name": "base_velocity", "std": 0.3},
+    )
+
+
+@configclass
 class H85D435RoughCurriculumCfg(H85D435StairCurriculumCfg):
     base_velocity_stages = CurrTerm(
         func=mdp.apply_range_stages,
@@ -284,6 +298,41 @@ class H85D435RoughCurriculumCfg(H85D435StairCurriculumCfg):
         )
 
 
+@configclass
+class H85D435RoughRetrainCurriculumCfg(H85D435RoughCurriculumCfg):
+    """Fall-gated terrain plus fall-rate-gated push disturbance."""
+
+    disturbance_levels_fall_gated = CurrTerm(
+        func=disturbance_levels_fall_gated,
+        params={
+            "initial_scale": 0.20,
+            "min_scale": 0.10,
+            "max_scale": 1.00,
+            "window_episodes": 200,
+            "window_steps": 4000,
+            "target_fall_rate_low": 0.01,
+            "target_fall_rate_high": 0.03,
+            "increase_step": 0.02,
+            "decrease_factor": 0.85,
+            "cooldown_steps": 1500,
+            "min_mean_distance": 0.5,
+            "min_command_speed": 0.1,
+            "spec": [
+                {
+                    "term": "randomize_push_robot",
+                    "param": "velocity_range",
+                    "base": {"x": (-0.6, 0.6), "y": (-0.3, 0.3), "yaw": (-0.25, 0.25)},
+                }
+            ],
+        },
+    )
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.disturbance_ramp = None
+        self.standing_env_ratio_ramp = None
+
+
 def _set_command_ranges(cfg, velocity: dict, body: dict, ee: dict) -> None:
     cfg.commands.base_velocity.ranges.lin_vel_x = velocity["lin_vel_x"]
     cfg.commands.base_velocity.ranges.lin_vel_y = velocity["lin_vel_y"]
@@ -293,6 +342,40 @@ def _set_command_ranges(cfg, velocity: dict, body: dict, ee: dict) -> None:
     cfg.commands.body_pose.roll_range = body["roll_range"]
     for name, value in ee.items():
         setattr(cfg.commands.ee_pose.ranges, name, value)
+
+
+def _enable_axis_command_sampling(cfg) -> None:
+    """Enable teleoperation-style pure-axis command sampling.
+
+    The special samples use the ranges captured when the command manager is
+    created, so callers must set the final velocity ranges before env creation.
+    ``rel_standing_envs`` is disabled to avoid stacking zero sampling with
+    ``rel_zero_cmd_envs`` and changing the intended distribution.
+    """
+    velocity_cfg = cfg.commands.base_velocity
+    velocity_cfg.rel_zero_cmd_envs = 0.20
+    velocity_cfg.rel_only_lin_x_envs = 0.15
+    velocity_cfg.rel_only_lin_y_envs = 0.15
+    velocity_cfg.rel_only_ang_z_envs = 0.15
+    velocity_cfg.rel_standing_envs = 0.0
+    cfg.curriculum.standing_env_ratio_ramp = None
+
+
+def _configure_retrain_commands(cfg, *, pure_axis_sampling: bool) -> None:
+    """Use the flat model's full command space from the first rough step."""
+    _set_command_ranges(cfg, _VELOCITY_STAGE_3, _BODY_STAGE_3, _EE_STAGE_3)
+    cfg.curriculum.base_velocity_stages = None
+    cfg.curriculum.body_pose_stages = None
+    cfg.curriculum.ee_goal_stages = None
+    cfg.curriculum.standing_env_ratio_ramp = None
+    cfg.commands.body_pose.rel_default_pose_envs = 0.10
+
+    velocity_cfg = cfg.commands.base_velocity
+    velocity_cfg.rel_zero_cmd_envs = 0.10 if pure_axis_sampling else 0.0
+    velocity_cfg.rel_only_lin_x_envs = 0.10 if pure_axis_sampling else 0.0
+    velocity_cfg.rel_only_lin_y_envs = 0.10 if pure_axis_sampling else 0.0
+    velocity_cfg.rel_only_ang_z_envs = 0.10 if pure_axis_sampling else 0.0
+    velocity_cfg.rel_standing_envs = 0.0 if pure_axis_sampling else 0.10
 
 
 @configclass
@@ -360,6 +443,84 @@ class AS2WPiperXH85D435RoughHardEnvCfg(_H85D435RoughBaseEnvCfg):
         self.curriculum.disturbance_ramp = None
         self.curriculum.standing_env_ratio_ramp = None
         self.commands.base_velocity.rel_standing_envs = 0.10
+
+
+@configclass
+class AS2WPiperXH85D435RoughAxisEnvCfg(AS2WPiperXH85D435RoughEnvCfg):
+    """Pure-axis command fine-tune on the main rough terrain.
+
+    This is a focused fine-tune from the Main checkpoint.  Velocity, body pose,
+    and EE ranges start at their final curriculum values so the special command
+    categories do not silently sample from the easier Stage 1 ranges.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        _set_command_ranges(self, _VELOCITY_STAGE_3, _BODY_STAGE_3, _EE_STAGE_3)
+        self.curriculum.base_velocity_stages = None
+        self.curriculum.body_pose_stages = None
+        self.curriculum.ee_goal_stages = None
+        _enable_axis_command_sampling(self)
+
+
+@configclass
+class AS2WPiperXH85D435RoughHardAxisEnvCfg(AS2WPiperXH85D435RoughHardEnvCfg):
+    """Pure-axis command hardening on the maximum-difficulty rough terrain."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        _enable_axis_command_sampling(self)
+
+
+@configclass
+class _H85D435RoughRetrainBaseEnvCfg(_H85D435RoughBaseEnvCfg):
+    """Common retrain configuration starting from the flat attitude model."""
+
+    rewards: H85D435RoughRetrainRewardsCfg = H85D435RoughRetrainRewardsCfg()
+    curriculum: H85D435RoughRetrainCurriculumCfg = H85D435RoughRetrainCurriculumCfg()
+    initial_terrain_level: int | None = None
+
+
+@configclass
+class AS2WPiperXH85D435RoughRetrainEasyEnvCfg(_H85D435RoughRetrainBaseEnvCfg):
+    scene: H85D435RoughEasySceneCfg = H85D435RoughEasySceneCfg(
+        num_envs=4096, env_spacing=2.5
+    )
+
+    def __post_init__(self):
+        super().__post_init__()
+        _configure_retrain_commands(self, pure_axis_sampling=False)
+
+
+@configclass
+class AS2WPiperXH85D435RoughRetrainEnvCfg(_H85D435RoughRetrainBaseEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        _configure_retrain_commands(self, pure_axis_sampling=True)
+
+
+@configclass
+class AS2WPiperXH85D435RoughRetrainHardEnvCfg(_H85D435RoughRetrainBaseEnvCfg):
+    scene: H85D435RoughHardSceneCfg = H85D435RoughHardSceneCfg(
+        num_envs=4096, env_spacing=2.5
+    )
+
+    def __post_init__(self):
+        super().__post_init__()
+        _configure_retrain_commands(self, pure_axis_sampling=True)
+
+
+@configclass
+class AS2WPiperXH85D435RoughRetrainMainContinuationEnvCfg(
+    AS2WPiperXH85D435RoughRetrainEnvCfg
+):
+    """Emergency continuation with the Main curriculum state reconstructed."""
+
+    initial_terrain_level: int | None = 6
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.curriculum.disturbance_levels_fall_gated.params["initial_scale"] = 1.0
 
 
 def _configure_play(cfg, difficulty_range: tuple[float, float]) -> None:

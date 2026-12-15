@@ -28,6 +28,18 @@ Tasks:
   no-stair rough/slope training.
 * ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Hard-v0`` - hardening
   with full commands, faster IK targets and low boxes.
+* ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Axis-v0`` - Main
+  rough fine-tune with pure vx / vy / yaw command sampling.
+* ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Hard-Axis-v0`` -
+  pure-axis hardening on the maximum-difficulty rough terrain.
+* ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-Easy-v0`` -
+  full-attitude rough rehab from the flat checkpoint.
+* ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-v0`` -
+  retrained rough Main with fall-gated push disturbance and 10/10/10/10/60 sampling.
+* ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-Hard-v0`` -
+  final rough hardening with boxes and the same mixed command distribution.
+* ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-Main-Continuation-v0``
+  - emergency Main continuation with terrain level and disturbance reconstructed.
 """
 
 import gymnasium as gym
@@ -257,6 +269,95 @@ gym.register(
         ),
         "rsl_rl_cfg_entry_point": (
             f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435RoughHardPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Axis-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.rough_env_cfg:AS2WPiperXH85D435RoughAxisEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435RoughAxisPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Hard-Axis-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.rough_env_cfg:AS2WPiperXH85D435RoughHardAxisEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435RoughHardAxisPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-Easy-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.rough_env_cfg:AS2WPiperXH85D435RoughRetrainEasyEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435RoughRetrainEasyPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.rough_env_cfg:AS2WPiperXH85D435RoughRetrainEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435RoughRetrainPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-Hard-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.rough_env_cfg:AS2WPiperXH85D435RoughRetrainHardEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:AS2WPiperXH85D435RoughRetrainHardPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id=(
+        "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-"
+        "Rough-Retrain-Main-Continuation-v0"
+    ),
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.rough_env_cfg:"
+            "AS2WPiperXH85D435RoughRetrainMainContinuationEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:"
+            "AS2WPiperXH85D435RoughRetrainMainContinuationPPORunnerCfg"
         ),
     },
 )

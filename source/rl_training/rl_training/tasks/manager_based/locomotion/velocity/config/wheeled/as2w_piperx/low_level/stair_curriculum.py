@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 
 _FALL_WINDOW = 256
+_DISTURBANCE_STATE_KEY = "_fall_gated_disturbance_state"
 
 
 def _rolling_fall_rate(
@@ -183,6 +184,213 @@ def stair_terrain_levels_fall_gated(
             if mask.any():
                 state[f"level_{name}"] = levels[mask].mean()
     return state
+
+
+def _active_event_term_names(env: ManagerBasedRLEnv) -> set[str]:
+    """Return event names across all event modes."""
+    terms = getattr(env.event_manager, "active_terms", {})
+    if isinstance(terms, dict):
+        names: set[str] = set()
+        for mode_terms in terms.values():
+            names.update(mode_terms)
+        return names
+    return set(terms)
+
+
+def _scale_nested(value, scale: float):
+    """Recursively scale numeric values, ranges and dictionaries."""
+    if isinstance(value, dict):
+        return {key: _scale_nested(item, scale) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return tuple(_scale_nested(item, scale) for item in value)
+    return value * scale
+
+
+def _apply_disturbance_scale(
+    env: ManagerBasedRLEnv,
+    spec: Sequence[dict],
+    scale: float,
+) -> None:
+    """Apply an absolute disturbance scale to every active event parameter."""
+    active_terms = _active_event_term_names(env)
+    for item in spec:
+        term_name = item["term"]
+        if term_name not in active_terms:
+            continue
+        term_cfg = env.event_manager.get_term_cfg(term_name)
+        if term_cfg is None:
+            continue
+        new_value = _scale_nested(item["base"], scale)
+        if term_cfg.params.get(item["param"]) != new_value:
+            term_cfg.params[item["param"]] = new_value
+            env.event_manager.set_term_cfg(term_name, term_cfg)
+
+
+def _append_rolling_samples(
+    state: dict,
+    fell: torch.Tensor,
+    distance: torch.Tensor,
+    command_speed: torch.Tensor,
+    step: int,
+) -> None:
+    """Append reset samples to the bounded episode/step rolling window."""
+    window = int(state["window_episodes"])
+    count = min(int(fell.numel()), window)
+    if count == 0:
+        return
+
+    cursor = int(state["cursor"])
+    indices = (cursor + torch.arange(count, device=fell.device)) % window
+    state["fall_history"][indices] = fell[-count:]
+    state["distance_history"][indices] = distance[-count:]
+    state["command_speed_history"][indices] = command_speed[-count:]
+    state["step_history"][indices] = step
+    state["cursor"] = (cursor + count) % window
+    state["count"] = min(int(state["count"]) + count, window)
+
+
+def disturbance_levels_fall_gated(
+    env: ManagerBasedRLEnv,
+    env_ids: Sequence[int],
+    spec: Sequence[dict],
+    initial_scale: float = 0.20,
+    min_scale: float = 0.10,
+    max_scale: float = 1.00,
+    window_episodes: int = 200,
+    window_steps: int = 4000,
+    target_fall_rate_low: float = 0.01,
+    target_fall_rate_high: float = 0.03,
+    increase_step: float = 0.02,
+    decrease_factor: float = 0.85,
+    cooldown_steps: int = 1500,
+    min_mean_distance: float = 0.5,
+    min_command_speed: float = 0.1,
+) -> dict[str, torch.Tensor]:
+    """Adapt push disturbance from the rolling episode termination rate.
+
+    The scale decreases quickly above ``target_fall_rate_high``, increases
+    slowly below ``target_fall_rate_low`` only when recent moving episodes cover
+    enough distance, and stays fixed inside the target band. A cooldown prevents
+    oscillation. The state is intentionally in-memory only, so each formal
+    training stage must start a fresh run and only warm-start model weights.
+    """
+    if window_episodes <= 0 or window_steps <= 0:
+        raise ValueError("window_episodes and window_steps must be positive.")
+    if not 0.0 <= target_fall_rate_low < target_fall_rate_high <= 1.0:
+        raise ValueError("target fall rates must satisfy 0 <= low < high <= 1.")
+    if not 0.0 <= min_scale <= initial_scale <= max_scale:
+        raise ValueError("disturbance scales must satisfy 0 <= min <= initial <= max.")
+    if cooldown_steps < 0 or increase_step < 0.0 or not 0.0 < decrease_factor <= 1.0:
+        raise ValueError("invalid disturbance adjustment parameters.")
+
+    env_ids = torch.as_tensor(env_ids, dtype=torch.long, device=env.device)
+    state = getattr(env, _DISTURBANCE_STATE_KEY, None)
+    if state is None or int(state["window_episodes"]) != int(window_episodes):
+        state = {
+            "scale": float(initial_scale),
+            "last_adjust_step": 0,
+            "window_episodes": int(window_episodes),
+            "fall_history": torch.zeros(
+                int(window_episodes), dtype=torch.bool, device=env.device
+            ),
+            "distance_history": torch.zeros(
+                int(window_episodes), dtype=torch.float32, device=env.device
+            ),
+            "command_speed_history": torch.zeros(
+                int(window_episodes), dtype=torch.float32, device=env.device
+            ),
+            "step_history": torch.zeros(
+                int(window_episodes), dtype=torch.long, device=env.device
+            ),
+            "count": 0,
+            "cursor": 0,
+        }
+        setattr(env, _DISTURBANCE_STATE_KEY, state)
+        _apply_disturbance_scale(env, spec, state["scale"])
+        print(
+            f"[curriculum] disturbance fall-gated initialized at {state['scale']:.2f}x "
+            f"(step={env.common_step_counter})"
+        )
+
+    step = int(getattr(env, "common_step_counter", 0))
+    if env_ids.numel() > 0 and step > 0:
+        asset = env.scene["robot"]
+        distance = torch.linalg.norm(
+            asset.data.root_pos_w[env_ids, :2] - env.scene.env_origins[env_ids, :2],
+            dim=1,
+        )
+        command = env.command_manager.get_command("base_velocity")[env_ids]
+        command_speed = torch.linalg.norm(command[:, :2], dim=1)
+        fell = env.termination_manager.terminated[env_ids].bool()
+        _append_rolling_samples(state, fell, distance, command_speed, step)
+
+    count = int(state["count"])
+    if count == 0:
+        return {
+            "disturbance_scale": torch.tensor(state["scale"], device=env.device),
+            "rolling_fall_rate": torch.zeros((), device=env.device),
+            "mean_distance_m": torch.zeros((), device=env.device),
+        }
+
+    fall_history = state["fall_history"][:count]
+    distance_history = state["distance_history"][:count]
+    speed_history = state["command_speed_history"][:count]
+    step_history = state["step_history"][:count]
+    recent = step_history >= step - int(window_steps)
+    recent_fall = fall_history[recent]
+    recent_distance = distance_history[recent]
+    recent_speed = speed_history[recent]
+
+    if recent_fall.numel() == 0:
+        rolling_fall_rate = torch.zeros((), device=env.device)
+        mean_distance = torch.zeros((), device=env.device)
+        moving = torch.zeros_like(recent_speed, dtype=torch.bool)
+    else:
+        rolling_fall_rate = recent_fall.float().mean()
+        mean_distance = recent_distance.mean()
+        moving = recent_speed > min_command_speed
+    mean_moving_distance = (
+        recent_distance[moving].mean()
+        if moving.any()
+        else torch.zeros((), device=env.device)
+    )
+
+    reason = "warming_up"
+    adjusted = False
+    enough_samples = int(recent_fall.numel()) >= int(window_episodes)
+    cooldown_ready = step - int(state["last_adjust_step"]) >= int(cooldown_steps)
+    if step > 0 and enough_samples and cooldown_ready:
+        old_scale = float(state["scale"])
+        if float(rolling_fall_rate) > target_fall_rate_high:
+            state["scale"] = max(min_scale, old_scale * decrease_factor)
+            reason = "fall_rate_above_high"
+        elif float(rolling_fall_rate) < target_fall_rate_low:
+            if bool(moving.any()) and float(mean_moving_distance) >= min_mean_distance:
+                state["scale"] = min(max_scale, old_scale + increase_step)
+                reason = "fall_rate_below_low_with_progress"
+            else:
+                reason = "fall_rate_below_low_but_progress_low"
+        else:
+            reason = "fall_rate_in_target_band"
+        state["last_adjust_step"] = step
+        adjusted = abs(float(state["scale"]) - old_scale) > 1e-9
+        if adjusted:
+            _apply_disturbance_scale(env, spec, state["scale"])
+        print(
+            f"[curriculum] disturbance fall-gated scale={state['scale']:.2f}x "
+            f"fall_rate={float(rolling_fall_rate):.4f} "
+            f"mean_distance={float(mean_distance):.3f}m "
+            f"mean_moving_distance={float(mean_moving_distance):.3f}m "
+            f"reason={reason} step={step}"
+        )
+
+    return {
+        "disturbance_scale": torch.tensor(state["scale"], device=env.device),
+        "rolling_fall_rate": rolling_fall_rate,
+        "mean_distance_m": mean_distance,
+        "mean_moving_distance_m": mean_moving_distance,
+        "disturbance_adjusted": torch.tensor(float(adjusted), device=env.device),
+    }
 
 
 _COLUMN_NAMES_CACHE: dict[int, list[str] | None] = {}
