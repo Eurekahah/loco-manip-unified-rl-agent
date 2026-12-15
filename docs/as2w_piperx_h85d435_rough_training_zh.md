@@ -476,3 +476,77 @@ logs/eval/rough_retrain/videos/stairs_down.mp4
 抽帧核验：Easy 四类地形均正确显示；上坡 root height 约 `0.68-0.92 m`，
 下坡约 `-0.07-0.05 m`；Easy 和楼梯录像均无终止。楼梯 up/down 片段可见机器人
 逐级爬升和下降。
+
+### 远程训练迁移（2026-12-15）
+
+本地训练已迁移到两台 RTX 3090 24GB 远程主机：
+
+```text
+10.60.144.11:381  Main continuation
+10.60.144.11:635  预留评测与 Hard
+```
+
+两台主机使用独立 worktree，避免修改原有脏工作区：
+
+```text
+/root/autodl-tmp/loco-manip-h85d435-retrain-v2
+```
+
+同步方式：
+
+- 本地相关训练改动提交为 `8d37314 feat(as2w): add fall-gated rough retrain pipeline`；
+- 远程 GitHub TLS 不稳定，改用本地 `git diff --binary 2349bf9 HEAD` patch；
+- 在远程共同提交 `2349bf9` 上新建 worktree 并应用 patch；
+- H85D435 资产目录约 174 MB，单独打包同步到远程 worktree；
+- conda 环境为 `/root/miniconda3/envs/env_isaaclab`；
+- 运行时设置 `PYTHONPATH=source/rl_training:rsl_rl`。
+
+远程 smoke：
+
+- 两台主机均成功加载本地 `model_1300.pt`；
+- terrain level 初始化为 6，扰动 scale 初始化为 1.00x；
+- 16 env、2 iteration 无 NaN。
+
+正式 Main continuation：
+
+```text
+host: 381
+pid: 3709
+checkpoint: transfer_main1300/model_1300.pt
+iterations: 5700
+num_envs: 4096
+seed: 42
+log: logs/remote/main_cont_381.log
+```
+
+实测约 `4.1 s/iteration`，相比本地约 `8.4 s/iteration` 快约一倍；预计
+`2026-12-16 04:40` 左右完成。本地重复训练已停止，下一次检查触发器设在
+`2026-12-16 05:30`，届时在 635 评测 Easy/Main、录制地形 MP4，并从 Main
+最终 checkpoint 启动 Hard。
+
+### 远程 Hard（2026-12-15）
+
+Hard 已在 635 启动，基线为 381 当前保存的 Main continuation
+`model_100.pt`。启动前将 Hard 配置修正为：
+
+- initial terrain level `6`；
+- disturbance scale `1.00x`；
+- 完整 5D 命令采样 `10/10/10/10/60%`；
+- yaw reward `0.5`。
+
+正式训练：
+
+```text
+host: 635
+pid: 4622
+task: History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-Hard-v0
+checkpoint: transfer_main100/model_100.pt
+iterations: 4000
+num_envs: 4096
+seed: 42
+log: logs/remote/hard_635.log
+```
+
+首批 iteration 实测约 `4.2 s/iteration`，预计 `2026-12-16 03:00` 左右完成。
+Main 预计 `04:40` 完成，两台训练完成后统一做 Easy/Main/Hard 固定命令评测和
+地形录像。

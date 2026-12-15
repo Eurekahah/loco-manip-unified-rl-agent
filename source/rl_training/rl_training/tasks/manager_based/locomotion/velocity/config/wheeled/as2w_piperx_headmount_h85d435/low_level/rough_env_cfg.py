@@ -504,10 +504,12 @@ class AS2WPiperXH85D435RoughRetrainHardEnvCfg(_H85D435RoughRetrainBaseEnvCfg):
     scene: H85D435RoughHardSceneCfg = H85D435RoughHardSceneCfg(
         num_envs=4096, env_spacing=2.5
     )
+    initial_terrain_level: int | None = 6
 
     def __post_init__(self):
         super().__post_init__()
         _configure_retrain_commands(self, pure_axis_sampling=True)
+        self.curriculum.disturbance_levels_fall_gated.params["initial_scale"] = 1.0
 
 
 @configclass
