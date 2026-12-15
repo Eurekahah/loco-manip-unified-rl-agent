@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import sys
@@ -25,6 +26,11 @@ parser.add_argument(
     type=str,
     default=None,
     help="Optional PPO teacher checkpoint; overrides the SuperMimic actor for diagnostics.",
+)
+parser.add_argument(
+    "--teacher_history_encoder_type",
+    choices=("tcn", "mlp", "gru"),
+    default="tcn",
 )
 parser.add_argument("--steps", type=int, default=300)
 parser.add_argument("--warmup_steps", type=int, default=20)
@@ -78,6 +84,23 @@ parser.add_argument(
     default=None,
     help="Optional JSON path for mean real-simulation reward terms.",
 )
+parser.add_argument(
+    "--timeseries_output",
+    type=str,
+    default=None,
+    help="Optional per-control-step CSV diagnostics for one environment.",
+)
+parser.add_argument(
+    "--timeseries_env",
+    type=int,
+    default=0,
+    help="Environment index used by --timeseries_output.",
+)
+parser.add_argument(
+    "--disable_action_filter",
+    action="store_true",
+    help="Diagnostics only: force causal action filter alpha to one.",
+)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 sys.argv = [sys.argv[0]] + hydra_args
@@ -95,12 +118,18 @@ from isaaclab_tasks.utils.hydra import hydra_task_config
 
 import rl_training.tasks  # noqa: F401
 from rl_training.supermimic.env_adapter import AS2WPiperXAdapter
-from rl_training.supermimic.models import HistoryActor
+from rl_training.supermimic.models import (
+    HistoryActor,
+    action_filter_alpha_vector,
+    causal_action_filter,
+    joint_limit_action_bounds,
+)
 from rl_training.supermimic.state import (
     ContextLayout,
     StateLayout,
     goal_dim_for_mode,
     goal_trajectory,
+    pitch_from_gravity,
 )
 from rl_training.supermimic.teacher import PPOHistoryTeacher
 from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_piperx.profile import (
@@ -170,6 +199,9 @@ def main(env_cfg, _agent_cfg=None) -> None:
         observation_mode=observation_mode,
         reward_aux_dim=int(state_layout_data.get("reward_aux_dim", 0)),
     )
+    teacher_policy_dim = state_layout.policy_obs_dim
+    if state_layout.observation_mode == "compact_motion":
+        teacher_policy_dim += 3
     context_layout = ContextLayout(sim_dim=privileged_dim)
     adapter = AS2WPiperXAdapter(
         env,
@@ -186,6 +218,44 @@ def main(env_cfg, _agent_cfg=None) -> None:
     if train_config.get("hold_legs", False):
         action_mask = torch.zeros(action_dim, device=adapter.device)
         action_mask[adapter.wheel_action_ids] = 1.0
+    action_projection = str(
+        actor_layout.get(
+            "action_projection",
+            train_config.get("action_projection", "none"),
+        )
+    )
+    action_filter_alpha = float(
+        actor_layout.get(
+            "action_filter_alpha",
+            train_config.get("action_filter_alpha", 1.0),
+        )
+    )
+    wheel_action_filter_alpha_value = actor_layout.get(
+        "wheel_action_filter_alpha",
+        train_config.get("wheel_action_filter_alpha"),
+    )
+    wheel_action_filter_alpha = (
+        None
+        if wheel_action_filter_alpha_value is None
+        else float(wheel_action_filter_alpha_value)
+    )
+    action_lower = action_upper = None
+    if action_projection != "none":
+        action_scale, _ = adapter.action_scale_offset()
+        action_lower, action_upper = joint_limit_action_bounds(
+            adapter.joint_limits,
+            list(adapter.leg_joint_ids),
+            list(adapter.leg_action_ids),
+            action_dim,
+            action_scale,
+            float(train_config.get("action_limit", 3.0)),
+            float(
+                actor_layout.get(
+                    "action_safety_margin",
+                    train_config.get("action_safety_margin", 0.1),
+                )
+            ),
+        )
     actor = HistoryActor(
         obs_dim=state_layout.policy_obs_dim,
         action_dim=action_dim,
@@ -195,6 +265,15 @@ def main(env_cfg, _agent_cfg=None) -> None:
         action_mask=action_mask,
         goal_length=goal_length,
         goal_dim=goal_dim,
+        action_lower=action_lower,
+        action_upper=action_upper,
+        action_projection=action_projection,
+        action_projection_softness=float(
+            actor_layout.get(
+                "action_projection_softness",
+                train_config.get("action_projection_softness", 0.05),
+            )
+        ),
     ).to(adapter.device)
     if args_cli.actor_key not in checkpoint or checkpoint[args_cli.actor_key] is None:
         raise KeyError(f"checkpoint has no actor state under {args_cli.actor_key!r}")
@@ -205,11 +284,13 @@ def main(env_cfg, _agent_cfg=None) -> None:
         teacher = PPOHistoryTeacher(
             args_cli.teacher_checkpoint,
             adapter.device,
-            policy_dim=state_layout.policy_obs_dim,
+            policy_dim=teacher_policy_dim,
             history_dim=history_length * state_layout.history_step_dim,
             privileged_dim=context_layout.sim_dim,
-            critic_dim=state_layout.policy_obs_dim + 3 + context_layout.sim_dim,
+            critic_dim=teacher_policy_dim + 3 + context_layout.sim_dim,
             action_dim=action_dim,
+            history_length=history_length,
+            history_encoder_type=args_cli.teacher_history_encoder_type,
         )
     obs = adapter.reset()
 
@@ -230,6 +311,11 @@ def main(env_cfg, _agent_cfg=None) -> None:
     leg_action_indices = [
         index for index in range(action_dim) if index not in set(wheel_action_indices)
     ]
+    leg_joint_indices = torch.as_tensor(
+        adapter.leg_joint_ids,
+        device=adapter.device,
+        dtype=torch.long,
+    )
     print(
         f"[eval] robot_joints={robot.num_joints} joint_term_ids={joint_term._joint_ids} "
         f"action_dim={env.unwrapped.action_manager.total_action_dim} "
@@ -279,6 +365,18 @@ def main(env_cfg, _agent_cfg=None) -> None:
     fall_count = torch.zeros(len(commands), dtype=torch.long, device=adapter.device)
     timeout_count = torch.zeros(len(commands), dtype=torch.long, device=adapter.device)
     measured_steps = 0
+    if args_cli.timeseries_env < 0 or args_cli.timeseries_env >= len(commands):
+        raise ValueError(
+            f"--timeseries_env must be in [0, {len(commands) - 1}], "
+            f"got {args_cli.timeseries_env}"
+        )
+    timeseries_rows: list[dict[str, float | int]] = []
+    previous_action = torch.zeros(
+        adapter.num_envs,
+        action_dim,
+        device=adapter.device,
+    )
+    previous_raw_action = previous_action.clone()
     video_writer = None
     if render_video:
         import cv2
@@ -323,12 +421,47 @@ def main(env_cfg, _agent_cfg=None) -> None:
             adapter.step_dt,
         )
         if teacher is not None:
-            action = teacher.act(policy_obs, adapter.teacher_history(obs))
+            teacher_policy_obs = policy_obs
+            if state_layout.observation_mode == "compact_motion":
+                teacher_policy_obs = torch.cat(
+                    [
+                        policy_obs,
+                        context[..., context_layout.command],
+                    ],
+                    dim=-1,
+                )
+            action = teacher.act(
+                teacher_policy_obs,
+                adapter.teacher_history(obs),
+            )
+            raw_action = action
         elif action_override is None:
             with torch.no_grad():
-                action = actor(policy_obs, history, goal.flatten(1))
+                action, raw_action = actor.forward_with_raw(
+                    policy_obs,
+                    history,
+                    goal.flatten(1),
+                )
         else:
             action = action_override.unsqueeze(0).expand(adapter.num_envs, -1)
+            raw_action = action
+        filter_alpha = action_filter_alpha_vector(
+            action_dim,
+            action_filter_alpha,
+            wheel_action_filter_alpha,
+            adapter.wheel_action_ids,
+            adapter.device,
+        )
+        if args_cli.disable_action_filter:
+            filter_alpha.fill_(1.0)
+        action = causal_action_filter(
+            action,
+            previous_action,
+            filter_alpha,
+        ).clamp(
+            -float(train_config.get("action_limit", 3.0)),
+            float(train_config.get("action_limit", 3.0)),
+        )
         if step == 0:
             print(
                 f"[eval] action shape={tuple(action.shape)} min={action.min().item():.6g} "
@@ -358,6 +491,218 @@ def main(env_cfg, _agent_cfg=None) -> None:
             if state_layout.reward_aux_dim > 0:
                 wheel_force = measured_state[:, state_layout.wheel_contact_force]
                 wheel_contact_count_sum += (wheel_force > 1.0).sum(dim=-1).float()
+            env_index = args_cli.timeseries_env
+            current_split = state_layout.split(state)
+            measured_split = state_layout.split(measured_state)
+            leg_q = current_split["joint_pos"].index_select(-1, leg_joint_indices)
+            next_leg_q = measured_split["joint_pos"].index_select(
+                -1, leg_joint_indices
+            )
+            current_leg_vel = current_split["joint_vel"].index_select(
+                -1, leg_joint_indices
+            )
+            next_leg_vel = measured_split["joint_vel"].index_select(
+                -1, leg_joint_indices
+            )
+            wheel_vel = measured_split["joint_vel"][
+                :, wheel_action_indices
+            ]
+            leg_limits = adapter.joint_limits.index_select(0, leg_joint_indices)
+            joint_overrun = (
+                (leg_limits[:, 0].unsqueeze(0) - next_leg_q).clamp_min(0.0)
+                + (next_leg_q - leg_limits[:, 1].unsqueeze(0)).clamp_min(0.0)
+            )
+            action_diff = (action - previous_action).abs()
+            raw_action_diff = (raw_action - previous_raw_action).abs()
+            projection_delta = (action - raw_action).abs()
+            measured_force = measured_state[
+                :, state_layout.wheel_contact_force
+            ]
+            measured_leg_torque = measured_split["reward_aux"][..., :12]
+            measured_leg_power = measured_leg_torque * next_leg_vel
+            measured_wheel_torque = data.applied_torque[
+                :, adapter.wheel_joint_ids
+            ]
+            measured_wheel_power = measured_wheel_torque * wheel_vel
+            measured_wheel_z = data.body_pos_w[
+                :, adapter.wheel_body_ids, 2
+            ]
+            measured_base_z = data.root_pos_w[:, 2:3]
+            measured_wheel_height = measured_wheel_z - measured_base_z
+            measured_body_pitch = pitch_from_gravity(
+                measured_split["gravity"]
+            )
+            timeseries_rows.append(
+                {
+                    "step": step,
+                    "reset": int(done[env_index].item()),
+                    "vx_cmd": commands[env_index],
+                    "vy_cmd": vy_commands[env_index],
+                    "wz_cmd": wz_commands[env_index],
+                    "vx": float(data.root_lin_vel_b[env_index, 0]),
+                    "vy": float(data.root_lin_vel_b[env_index, 1]),
+                    "wz": float(data.root_ang_vel_b[env_index, 2]),
+                    "reward": float(reward[env_index]),
+                    "body_height": float(
+                        measured_split["body_height"][env_index, 0]
+                    ),
+                    "joint_pos_abs_max": float(
+                        measured_split["joint_pos"][env_index].abs().max()
+                    ),
+                    "leg_joint_overrun_max": float(
+                        joint_overrun[env_index].max()
+                    ),
+                    "leg_joint_overrun_mean": float(
+                        joint_overrun[env_index].mean()
+                    ),
+                    "leg_joint_vel_abs_mean": float(
+                        next_leg_vel[env_index].abs().mean()
+                    ),
+                    "leg_joint_vel_abs_max": float(
+                        next_leg_vel[env_index].abs().max()
+                    ),
+                    "wheel_vel_abs_mean": float(
+                        wheel_vel[env_index].abs().mean()
+                    ),
+                    "leg_joint_acc_l1": float(
+                        (
+                            (next_leg_vel[env_index] - current_leg_vel[env_index])
+                            / adapter.step_dt
+                        ).abs().mean()
+                    ),
+                    "wheel_joint_acc_l1": float(
+                        (
+                            (
+                                measured_split["joint_vel"][
+                                    env_index, wheel_action_indices
+                                ]
+                                - current_split["joint_vel"][
+                                    env_index, wheel_action_indices
+                                ]
+                            )
+                            / adapter.step_dt
+                        ).abs().mean()
+                    ),
+                    "action_abs_mean": float(
+                        action[env_index].abs().mean()
+                    ),
+                    "raw_action_abs_mean": float(
+                        raw_action[env_index].abs().mean()
+                    ),
+                    "projection_delta_abs_mean": float(
+                        projection_delta[env_index].mean()
+                    ),
+                    "projection_active_fraction": float(
+                        projection_delta[env_index].gt(1e-6).float().mean()
+                    ),
+                    "action_diff_l1": float(
+                        action_diff[env_index].mean()
+                    ),
+                    "raw_action_diff_l1": float(
+                        raw_action_diff[env_index].mean()
+                    ),
+                    "leg_action_diff_l1": float(
+                        action_diff[env_index, leg_action_indices].mean()
+                    ),
+                    "wheel_action_diff_l1": float(
+                        action_diff[env_index, wheel_action_indices].mean()
+                    ),
+                    "wheel_contact_count": float(
+                        (measured_force[env_index] > 1.0).sum()
+                    ),
+                    "wheel_force_min": float(
+                        measured_force[env_index].min()
+                    ),
+                    "wheel_force_mean": float(
+                        measured_force[env_index].mean()
+                    ),
+                    "gravity_x": float(
+                        measured_split["gravity"][env_index, 0]
+                    ),
+                    "gravity_y": float(
+                        measured_split["gravity"][env_index, 1]
+                    ),
+                    "gravity_z": float(
+                        measured_split["gravity"][env_index, 2]
+                    ),
+                    "body_pitch": float(
+                        measured_body_pitch[env_index]
+                    ),
+                    "done": int(done[env_index].item()),
+                    **{
+                        f"action_{index}": float(
+                            action[env_index, index]
+                        )
+                        for index in range(action_dim)
+                    },
+                    **{
+                        f"raw_action_{index}": float(
+                            raw_action[env_index, index]
+                        )
+                        for index in range(action_dim)
+                    },
+                    **{
+                        f"leg_torque_{index}": float(
+                            measured_leg_torque[env_index, index]
+                        )
+                        for index in range(12)
+                    },
+                    **{
+                        f"leg_velocity_{index}": float(
+                            next_leg_vel[env_index, index]
+                        )
+                        for index in range(12)
+                    },
+                    **{
+                        f"leg_position_{index}": float(
+                            next_leg_q[env_index, index]
+                        )
+                        for index in range(12)
+                    },
+                    **{
+                        f"leg_power_{index}": float(
+                            measured_leg_power[env_index, index]
+                        )
+                        for index in range(12)
+                    },
+                    **{
+                        f"wheel_force_{index}": float(
+                            measured_force[env_index, index]
+                        )
+                        for index in range(4)
+                    },
+                    **{
+                        f"wheel_torque_{index}": float(
+                            measured_wheel_torque[env_index, index]
+                        )
+                        for index in range(4)
+                    },
+                    **{
+                        f"wheel_power_{index}": float(
+                            measured_wheel_power[env_index, index]
+                        )
+                        for index in range(4)
+                    },
+                    **{
+                        f"wheel_velocity_{index}": float(
+                            wheel_vel[env_index, index]
+                        )
+                        for index in range(4)
+                    },
+                    **{
+                        f"wheel_z_{index}": float(
+                            measured_wheel_z[env_index, index]
+                        )
+                        for index in range(4)
+                    },
+                    **{
+                        f"wheel_height_rel_base_{index}": float(
+                            measured_wheel_height[env_index, index]
+                        )
+                        for index in range(4)
+                    },
+                }
+            )
             reward_sum += reward
             reward_term_sum += env.unwrapped.reward_manager._step_reward.detach()
             done_count += done.long()
@@ -365,6 +710,8 @@ def main(env_cfg, _agent_cfg=None) -> None:
             timeout_count += env.unwrapped.reset_time_outs.long()
             measured_steps += 1
 
+        previous_action = action.detach().clone()
+        previous_raw_action = raw_action.detach().clone()
         if video_writer is not None:
             import cv2
 
@@ -424,6 +771,67 @@ def main(env_cfg, _agent_cfg=None) -> None:
     if video_writer is not None:
         video_writer.release()
         print(f"[eval] wrote video: {os.path.abspath(args_cli.video)}", flush=True)
+
+    if args_cli.timeseries_output is not None:
+        timeseries_path = os.path.abspath(args_cli.timeseries_output)
+        os.makedirs(os.path.dirname(timeseries_path), exist_ok=True)
+        fieldnames = [
+            "step",
+            "reset",
+            "vx_cmd",
+            "vy_cmd",
+            "wz_cmd",
+            "vx",
+            "vy",
+            "wz",
+            "reward",
+            "body_height",
+            "joint_pos_abs_max",
+            "leg_joint_overrun_max",
+            "leg_joint_overrun_mean",
+            "leg_joint_vel_abs_mean",
+            "leg_joint_vel_abs_max",
+            "wheel_vel_abs_mean",
+            "leg_joint_acc_l1",
+            "wheel_joint_acc_l1",
+            "action_abs_mean",
+            "raw_action_abs_mean",
+            "projection_delta_abs_mean",
+            "projection_active_fraction",
+            "action_diff_l1",
+            "raw_action_diff_l1",
+            "leg_action_diff_l1",
+            "wheel_action_diff_l1",
+            "wheel_contact_count",
+            "wheel_force_min",
+            "wheel_force_mean",
+            "gravity_x",
+            "gravity_y",
+            "gravity_z",
+            "body_pitch",
+            "done",
+            *[f"action_{index}" for index in range(action_dim)],
+            *[f"raw_action_{index}" for index in range(action_dim)],
+            *[f"leg_torque_{index}" for index in range(12)],
+            *[f"leg_velocity_{index}" for index in range(12)],
+            *[f"leg_position_{index}" for index in range(12)],
+            *[f"leg_power_{index}" for index in range(12)],
+            *[f"wheel_force_{index}" for index in range(4)],
+            *[f"wheel_torque_{index}" for index in range(4)],
+            *[f"wheel_power_{index}" for index in range(4)],
+            *[f"wheel_velocity_{index}" for index in range(4)],
+            *[f"wheel_z_{index}" for index in range(4)],
+            *[f"wheel_height_rel_base_{index}" for index in range(4)],
+        ]
+        with open(timeseries_path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(timeseries_rows)
+        print(
+            f"[eval] wrote {len(timeseries_rows)} timeseries rows: "
+            f"{timeseries_path}",
+            flush=True,
+        )
 
     measured_steps = max(measured_steps, 1)
     velocity_mean = velocity_sum / measured_steps

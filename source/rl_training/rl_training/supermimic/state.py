@@ -284,6 +284,70 @@ def policy_obs_from_state(
     )
 
 
+def compact_current_noise_bounds(
+    num_actions: int = 16,
+    device: torch.device | str = "cpu",
+) -> torch.Tensor:
+    """Official proprio-noise half-widths in compact 49-D observation units."""
+    return torch.cat(
+        [
+            torch.full((3,), 0.20 * 0.25, device=device),
+            torch.full((3,), 0.05, device=device),
+            torch.zeros(3, device=device),
+            torch.full((12,), 0.01, device=device),
+            torch.full((12,), 0.50 * 0.05, device=device),
+            torch.zeros(num_actions, device=device),
+        ]
+    )
+
+
+def compact_history_noise_bounds(
+    num_actions: int = 16,
+    device: torch.device | str = "cpu",
+) -> torch.Tensor:
+    """Official proprio-noise half-widths in compact 49-D history units."""
+    return torch.cat(
+        [
+            torch.full((3,), 0.20, device=device),
+            torch.full((3,), 0.05, device=device),
+            torch.full((12,), 0.01, device=device),
+            torch.full((12,), 0.50, device=device),
+            torch.zeros(num_actions, device=device),
+            torch.zeros(3, device=device),
+        ]
+    )
+
+
+def add_compact_current_proprio_noise(
+    policy_obs: torch.Tensor,
+    num_actions: int = 16,
+) -> torch.Tensor:
+    """Apply official uniform proprio jitter to compact policy observations."""
+    bounds = compact_current_noise_bounds(num_actions, policy_obs.device)
+    if policy_obs.shape[-1] != bounds.numel():
+        raise ValueError(
+            f"expected compact observation width {bounds.numel()}, "
+            f"got {policy_obs.shape[-1]}"
+        )
+    noise = (torch.rand_like(policy_obs) * 2.0 - 1.0) * bounds
+    return policy_obs + noise.detach()
+
+
+def add_compact_history_proprio_noise(
+    history: torch.Tensor,
+    num_actions: int = 16,
+) -> torch.Tensor:
+    """Apply official uniform proprio jitter to compact history frames."""
+    bounds = compact_history_noise_bounds(num_actions, history.device)
+    if history.shape[-1] != bounds.numel():
+        raise ValueError(
+            f"expected compact history width {bounds.numel()}, "
+            f"got {history.shape[-1]}"
+        )
+    noise = (torch.rand_like(history) * 2.0 - 1.0) * bounds
+    return history + noise.detach()
+
+
 def command_goal_trajectory(
     state: torch.Tensor,
     context: torch.Tensor,
@@ -549,6 +613,8 @@ def sanitize_state(
 
 
 __all__ = [
+    "add_compact_current_proprio_noise",
+    "add_compact_history_proprio_noise",
     "ContextLayout",
     "StateLayout",
     "command_goal_trajectory",
@@ -560,5 +626,7 @@ __all__ = [
     "pitch_from_gravity",
     "roll_from_gravity",
     "sanitize_state",
+    "compact_current_noise_bounds",
+    "compact_history_noise_bounds",
     "waypoint_goal_trajectory",
 ]

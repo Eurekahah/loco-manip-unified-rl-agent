@@ -22,6 +22,9 @@ class PPOHistoryTeacher:
         privileged_dim: int = 54,
         critic_dim: int = 140,
         action_dim: int = 16,
+        history_length: int = 10,
+        history_encoder_type: str = "tcn",
+        history_encoder_mlp_hidden_dims: tuple[int, ...] = (256, 128),
     ):
         self.device = torch.device(device)
         self.policy_dim = int(policy_dim)
@@ -29,6 +32,7 @@ class PPOHistoryTeacher:
         self.privileged_dim = int(privileged_dim)
         self.critic_dim = int(critic_dim)
         self.action_dim = int(action_dim)
+        self.history_length = int(history_length)
 
         obs = TensorDict(
             {
@@ -50,11 +54,12 @@ class PPOHistoryTeacher:
             },
             num_actions=self.action_dim,
             latent_dim=32,
-            history_length=10,
+            history_length=self.history_length,
             history_encoder_hidden_channels=(32, 32, 32),
             history_encoder_kernel_sizes=(4, 3, 2),
             history_encoder_strides=(2, 1, 1),
-            history_encoder_type="tcn",
+            history_encoder_type=history_encoder_type,
+            history_encoder_mlp_hidden_dims=history_encoder_mlp_hidden_dims,
             privileged_encoder_hidden_dims=(128, 64),
             teacher_recon_hidden_dims=(128, 128),
             actor_hidden_dims=(512, 256, 128),

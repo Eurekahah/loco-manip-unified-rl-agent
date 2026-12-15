@@ -53,6 +53,12 @@ parser.add_argument(
     help="RSL-RL ActorCriticHistory checkpoint used to mix teacher trajectories into replay.",
 )
 parser.add_argument(
+    "--teacher_history_encoder_type",
+    choices=("tcn", "mlp", "gru"),
+    default="tcn",
+    help="History encoder type in the PPO teacher checkpoint.",
+)
+parser.add_argument(
     "--teacher_mix",
     type=float,
     default=0.3,
@@ -113,6 +119,19 @@ parser.add_argument(
     help="Predict velocity increments and corrections on top of semi-implicit state drift.",
 )
 parser.add_argument(
+    "--wm_prediction_mode",
+    choices=("full", "velocity22"),
+    default="full",
+    help=(
+        "World-model prediction interface. 'full' preserves legacy 76-D "
+        "residuals; 'velocity22' predicts 22 velocity deltas plus the 18-D "
+        "reward auxiliary while keeping the public 76-D state."
+    ),
+)
+parser.add_argument("--wm_core_loss_scale", type=float, default=1.0)
+parser.add_argument("--wm_integrated_loss_scale", type=float, default=1.0)
+parser.add_argument("--wm_aux_loss_scale", type=float, default=1.0)
+parser.add_argument(
     "--wm_lr_scale",
     type=float,
     default=1.0,
@@ -154,6 +173,24 @@ parser.add_argument(
     help="Actor update schedule as start:interval pairs, e.g. 0:10,300:5,800:2.",
 )
 parser.add_argument(
+    "--critic_warmup_iters",
+    type=int,
+    default=0,
+    help=(
+        "Freeze actor updates for this many initial iterations while continuing "
+        "world-model and critic updates."
+    ),
+)
+parser.add_argument(
+    "--actor_ramp_iters",
+    type=int,
+    default=0,
+    help=(
+        "Linearly ramp the actor learning rate from zero to its configured value "
+        "over this many iterations after critic warmup."
+    ),
+)
+parser.add_argument(
     "--start_sampling",
     choices=("uniform", "low_return"),
     default="uniform",
@@ -161,6 +198,23 @@ parser.add_argument(
 )
 parser.add_argument("--start_priority_scale", type=float, default=4.0)
 parser.add_argument("--start_failure_priority", type=float, default=8.0)
+parser.add_argument(
+    "--wm_replay_sampling",
+    choices=("uniform", "mixed"),
+    default="uniform",
+    help="World-model window replay: uniform, or mixed uniform/priority/archive.",
+)
+parser.add_argument("--wm_uniform_fraction", type=float, default=0.5)
+parser.add_argument("--wm_priority_fraction", type=float, default=0.25)
+parser.add_argument("--wm_archive_fraction", type=float, default=0.25)
+parser.add_argument("--wm_archive_error_quantile", type=float, default=0.9)
+parser.add_argument(
+    "--wm_archive_high_energy",
+    action="store_true",
+    help="Archive windows with high real leg power or high wheel force.",
+)
+parser.add_argument("--wm_energy_archive_ratio", type=float, default=1.3)
+parser.add_argument("--wm_contact_archive_force", type=float, default=120.0)
 parser.add_argument("--gamma", type=float, default=0.99)
 parser.add_argument("--lam", type=float, default=0.95)
 parser.add_argument(
@@ -182,6 +236,86 @@ parser.add_argument(
     help=(
         "Optional wheel-action noise override sent to simulation only. "
         "Policy observations and history still store the clean action."
+    ),
+)
+parser.add_argument(
+    "--action_projection",
+    choices=("none", "clamp", "smooth"),
+    default="none",
+    help=(
+        "W2 diagnostics: project leg position action targets inside joint "
+        "limits. This changes strict 19-term reward equivalence."
+    ),
+)
+parser.add_argument("--action_safety_margin", type=float, default=0.1)
+parser.add_argument("--action_projection_softness", type=float, default=0.05)
+parser.add_argument(
+    "--action_filter_alpha",
+    type=float,
+    default=1.0,
+    help=(
+        "Causal first-order action low-pass alpha in (0, 1]. "
+        "1 disables filtering."
+    ),
+)
+parser.add_argument(
+    "--wheel_action_filter_alpha",
+    type=float,
+    default=None,
+    help="Optional wheel-only override for --action_filter_alpha.",
+)
+parser.add_argument(
+    "--imagination_action_noise",
+    type=float,
+    default=0.0,
+    help=(
+        "Diagnostic stochastic-action noise inside each imagined WM step. "
+        "The deployment actor remains deterministic."
+    ),
+)
+parser.add_argument(
+    "--imagination_proprio_noise",
+    action="store_true",
+    help=(
+        "Apply the official SuperMimic uniform proprio noise to imagined "
+        "current observations and every history frame. Actions and commands "
+        "remain noise-free."
+    ),
+)
+parser.add_argument(
+    "--real_ppo_enabled",
+    action="store_true",
+    help=(
+        "Collect real Isaac transitions and correct this HistoryActor with "
+        "on-policy PPO."
+    ),
+)
+parser.add_argument(
+    "--real_ppo_only",
+    action="store_true",
+    help=(
+        "Use real-environment PPO correction only; skip world-model and "
+        "imagined-policy updates."
+    ),
+)
+parser.add_argument("--real_ppo_rollout_steps", type=int, default=24)
+parser.add_argument("--real_ppo_epochs", type=int, default=4)
+parser.add_argument("--real_ppo_minibatches", type=int, default=8)
+parser.add_argument("--real_ppo_clip", type=float, default=0.2)
+parser.add_argument("--real_ppo_value_coef", type=float, default=0.5)
+parser.add_argument("--real_ppo_target_kl", type=float, default=0.02)
+parser.add_argument(
+    "--real_ppo_reset_optimizers",
+    action="store_true",
+    help="Reset actor/critic Adam state after loading the resumed checkpoint.",
+)
+parser.add_argument(
+    "--real_ppo_energy_scale",
+    type=float,
+    default=1.0,
+    help=(
+        "Diagnostic W6-B multiplier for the four existing PPO energy terms "
+        "in the real training reward; real evaluation reward is unchanged."
     ),
 )
 parser.add_argument(
@@ -209,6 +343,50 @@ parser.add_argument(
     help=(
         "Remove body height/pitch/roll tracking from the PPO-aligned reward. "
         "Used by velocity-only comparison tasks."
+    ),
+)
+parser.add_argument("--wm_energy_torque_scale", type=float, default=1.0)
+parser.add_argument("--wm_energy_power_scale", type=float, default=1.0)
+parser.add_argument("--wm_energy_leg_acc_scale", type=float, default=1.0)
+parser.add_argument("--wm_energy_wheel_acc_scale", type=float, default=1.0)
+parser.add_argument(
+    "--wm_support_contact_weight",
+    type=float,
+    default=0.0,
+    help=(
+        "Diagnostic shaping weight for missing multi-wheel support under an "
+        "active command. Zero preserves the original reward objective."
+    ),
+)
+parser.add_argument("--wm_support_contact_target", type=float, default=2.0)
+parser.add_argument("--wm_support_contact_softness", type=float, default=2.0)
+parser.add_argument(
+    "--wm_analytic_pd_energy",
+    action="store_true",
+    help=(
+        "Evaluate imagined leg torque/power with the analytic PD control law "
+        "instead of the learned auxiliary torque head. Evaluation remains the "
+        "unchanged 19-term real reward."
+    ),
+)
+parser.add_argument("--wm_leg_pd_stiffness", type=float, default=250.0)
+parser.add_argument("--wm_leg_pd_damping", type=float, default=6.0)
+parser.add_argument(
+    "--wm_attitude_weight",
+    type=float,
+    default=0.0,
+    help=(
+        "Diagnostic imagined-rollout pitch/roll stabilization shaping weight. "
+        "Zero preserves the original training objective."
+    ),
+)
+parser.add_argument(
+    "--wm_attitude_angular_velocity_weight",
+    type=float,
+    default=0.02,
+    help=(
+        "Relative weight of roll/pitch angular velocity in the attitude "
+        "stability shaping term."
     ),
 )
 parser.add_argument("--critic_epochs", type=int, default=5)
@@ -393,6 +571,7 @@ def main(env_cfg, _agent_cfg=None) -> None:
         goal_stride=args_cli.goal_stride,
         goal_ramp_steps=args_cli.goal_ramp_steps,
         teacher_checkpoint=args_cli.teacher_checkpoint,
+        teacher_history_encoder_type=args_cli.teacher_history_encoder_type,
         teacher_mix=args_cli.teacher_mix,
         teacher_mix_iters=args_cli.teacher_mix_iters,
         teacher_dagger_weight=args_cli.teacher_dagger_weight,
@@ -407,6 +586,10 @@ def main(env_cfg, _agent_cfg=None) -> None:
         wm_hidden=_parse_hidden(args_cli.wm_hidden),
         wm_activation=args_cli.wm_activation,
         wm_structured=args_cli.wm_structured,
+        wm_prediction_mode=args_cli.wm_prediction_mode,
+        wm_core_loss_scale=args_cli.wm_core_loss_scale,
+        wm_integrated_loss_scale=args_cli.wm_integrated_loss_scale,
+        wm_aux_loss_scale=args_cli.wm_aux_loss_scale,
         wm_lr_scale=args_cli.wm_lr_scale,
         pi_batch=args_cli.pi_batch,
         lr=args_cli.lr,
@@ -415,18 +598,59 @@ def main(env_cfg, _agent_cfg=None) -> None:
         actor_anchor_weight=args_cli.actor_anchor_weight,
         policy_update_interval=args_cli.policy_update_interval,
         policy_update_schedule=_parse_update_schedule(args_cli.policy_update_schedule),
+        critic_warmup_iters=args_cli.critic_warmup_iters,
+        actor_ramp_iters=args_cli.actor_ramp_iters,
         start_sampling=args_cli.start_sampling,
         start_priority_scale=args_cli.start_priority_scale,
         start_failure_priority=args_cli.start_failure_priority,
+        wm_replay_sampling=args_cli.wm_replay_sampling,
+        wm_uniform_fraction=args_cli.wm_uniform_fraction,
+        wm_priority_fraction=args_cli.wm_priority_fraction,
+        wm_archive_fraction=args_cli.wm_archive_fraction,
+        wm_archive_error_quantile=args_cli.wm_archive_error_quantile,
+        wm_archive_high_energy=args_cli.wm_archive_high_energy,
+        wm_energy_archive_ratio=args_cli.wm_energy_archive_ratio,
+        wm_contact_archive_force=args_cli.wm_contact_archive_force,
         gamma=args_cli.gamma,
         lam=args_cli.lam,
         policy_return_scale=args_cli.policy_return_scale,
         action_noise=args_cli.action_noise,
         wheel_action_noise=args_cli.wheel_action_noise,
+        action_projection=args_cli.action_projection,
+        action_safety_margin=args_cli.action_safety_margin,
+        action_projection_softness=args_cli.action_projection_softness,
+        action_filter_alpha=args_cli.action_filter_alpha,
+        wheel_action_filter_alpha=args_cli.wheel_action_filter_alpha,
+        imagination_action_noise=args_cli.imagination_action_noise,
+        imagination_proprio_noise=args_cli.imagination_proprio_noise,
+        real_ppo_enabled=args_cli.real_ppo_enabled,
+        real_ppo_only=args_cli.real_ppo_only,
+        real_ppo_rollout_steps=args_cli.real_ppo_rollout_steps,
+        real_ppo_epochs=args_cli.real_ppo_epochs,
+        real_ppo_minibatches=args_cli.real_ppo_minibatches,
+        real_ppo_clip=args_cli.real_ppo_clip,
+        real_ppo_value_coef=args_cli.real_ppo_value_coef,
+        real_ppo_target_kl=args_cli.real_ppo_target_kl,
+        real_ppo_reset_optimizers=args_cli.real_ppo_reset_optimizers,
+        real_ppo_energy_scale=args_cli.real_ppo_energy_scale,
         hold_legs=args_cli.hold_legs,
         action_limit=args_cli.action_limit,
         ppo_reward_alignment=args_cli.ppo_reward_alignment,
         include_body_pose_tracking=not args_cli.exclude_body_pose_reward,
+        wm_energy_torque_scale=args_cli.wm_energy_torque_scale,
+        wm_energy_power_scale=args_cli.wm_energy_power_scale,
+        wm_energy_leg_acc_scale=args_cli.wm_energy_leg_acc_scale,
+        wm_energy_wheel_acc_scale=args_cli.wm_energy_wheel_acc_scale,
+        wm_support_contact_weight=args_cli.wm_support_contact_weight,
+        wm_support_contact_target=args_cli.wm_support_contact_target,
+        wm_support_contact_softness=args_cli.wm_support_contact_softness,
+        wm_analytic_pd_energy=args_cli.wm_analytic_pd_energy,
+        wm_leg_pd_stiffness=args_cli.wm_leg_pd_stiffness,
+        wm_leg_pd_damping=args_cli.wm_leg_pd_damping,
+        wm_attitude_weight=args_cli.wm_attitude_weight,
+        wm_attitude_angular_velocity_weight=(
+            args_cli.wm_attitude_angular_velocity_weight
+        ),
         critic_epochs=args_cli.critic_epochs,
         critic_minibatches=args_cli.critic_minibatches,
         warmup_steps=args_cli.warmup_steps,

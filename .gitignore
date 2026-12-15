@@ -1,6 +1,8 @@
 # Omniverse
 **/*.dmp
 **/.thumbs
+/${data}/
+**/NvStreamer-*.etli
 
 # Python
 .DS_Store

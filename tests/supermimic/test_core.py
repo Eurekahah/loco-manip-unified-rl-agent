@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from types import SimpleNamespace
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -14,24 +15,48 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "source" / "rl_training" / "rl_training"))
 
 from supermimic.buffer import ReplayBuffer  # noqa: E402
-from supermimic.models import Critic, HistoryActor, WorldModel  # noqa: E402
+from supermimic.models import (  # noqa: E402
+    Critic,
+    HistoryActor,
+    WorldModel,
+    action_filter_alpha_vector,
+    causal_action_filter,
+    joint_limit_action_bounds,
+    smooth_clamp,
+)
 from supermimic.rewards import (  # noqa: E402
     RewardWeights,
+    analytic_leg_pd_torque,
+    attitude_stability_penalty,
+    joint_limit_overruns,
+    support_contact_penalty,
     termination_prob,
     velocity_reward,
     velocity_reward_components,
 )
+from supermimic.real_ppo import (  # noqa: E402
+    RealPPORollout,
+    compute_gae,
+    gaussian_log_prob,
+)
 from supermimic.trainer import (  # noqa: E402
     SupermimicTrainer,
     TrainConfig,
+    actor_update_fraction,
     initialization_manifest,
     scratch_contract_errors,
+    world_model_loss_components,
+    world_model_group_errors,
 )
 from supermimic.state import (  # noqa: E402
     REWARD_AUX_DIM,
     ContextLayout,
     StateLayout,
+    add_compact_current_proprio_noise,
+    add_compact_history_proprio_noise,
     command_goal_trajectory,
+    compact_current_noise_bounds,
+    compact_history_noise_bounds,
     goal_dim_for_mode,
     goal_trajectory,
     history_step_from_state,
@@ -46,6 +71,7 @@ NUM_JOINTS = 24
 NUM_ACTIONS = 16
 SIM_DIM = 54
 WHEELS = [3, 7, 11, 15]
+LEGS = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14]
 
 
 def _layout() -> StateLayout:
@@ -63,6 +89,81 @@ def test_layout_dimensions():
     assert layout.history_step_dim == 70
     assert layout.policy_obs_dim == 83
     assert context.context_dim == 67
+
+
+def test_real_ppo_gaussian_log_prob_masks_deterministic_dimensions():
+    mean = torch.zeros(2, 3)
+    std = torch.tensor([1.0, 0.5, 0.0])
+    action = mean.clone()
+    action[:, 0] = 1.0
+
+    log_prob = gaussian_log_prob(action, mean, std)
+    expected = (
+        -0.5
+        - 0.5 * torch.log(torch.tensor(2.0 * torch.pi))
+        - torch.log(torch.tensor(0.5))
+        - 0.5 * torch.log(torch.tensor(2.0 * torch.pi))
+    )
+    assert torch.allclose(log_prob, expected.expand_as(log_prob))
+    deterministic = gaussian_log_prob(
+        action + torch.tensor([0.0, 0.0, 5.0]), mean, std
+    )
+    assert torch.allclose(
+        deterministic - log_prob,
+        torch.zeros(2),
+    )
+
+
+def test_real_ppo_gae_stops_at_done_and_preserves_per_env_lanes():
+    rewards = torch.tensor([[1.0], [2.0], [3.0]])
+    dones = torch.tensor([[False], [True], [False]])
+    values = torch.zeros(3, 1)
+    next_values = torch.zeros(3, 1)
+
+    advantages, returns = compute_gae(
+        rewards, dones, values, next_values, gamma=0.5, lam=1.0
+    )
+
+    assert torch.allclose(advantages[:, 0], torch.tensor([2.0, 2.0, 3.0]))
+    assert torch.allclose(returns, advantages)
+
+
+def test_real_ppo_rollout_flattens_time_env_and_reports_full():
+    rollout = RealPPORollout(
+        steps=2,
+        num_envs=3,
+        device="cpu",
+        policy_obs_dim=4,
+        history_dim=5,
+        goal_dim=2,
+        state_dim=6,
+        context_dim=7,
+        action_dim=8,
+    )
+    for step in range(2):
+        rollout.add(
+            policy_obs=torch.full((3, 4), step),
+            history=torch.full((3, 5), step),
+            goal=torch.full((3, 2), step),
+            state=torch.full((3, 6), step),
+            next_state=torch.full((3, 6), step + 1),
+            context=torch.full((3, 7), step),
+            next_context=torch.full((3, 7), step + 1),
+            prev_action=torch.full((3, 8), step),
+            next_prev_action=torch.full((3, 8), step + 1),
+            action=torch.full((3, 8), step),
+            exec_action=torch.full((3, 8), step),
+            log_prob=torch.full((3,), float(step)),
+            reward=torch.full((3,), float(step)),
+            done=torch.zeros(3, dtype=torch.bool),
+        )
+
+    assert rollout.full
+    batch = rollout.batch()
+    assert batch.sequence["reward"].shape == (2, 3)
+    assert batch.flat["action"].shape == (6, 8)
+    assert torch.all(batch.flat["log_prob"][:3] == 0.0)
+    assert torch.all(batch.flat["log_prob"][3:] == 1.0)
 
 
 def test_compact_motion_layout_dimensions_and_selected_leg_inputs():
@@ -157,6 +258,31 @@ def test_body_velocity_goal_is_direct_3d_command():
         raise AssertionError("body_velocity must reject multi-frame goal_length")
 
 
+def test_official_compact_proprio_noise_masks_actions_and_commands():
+    current_bounds = compact_current_noise_bounds(16, "cpu")
+    history_bounds = compact_history_noise_bounds(16, "cpu")
+
+    assert current_bounds.shape == (49,)
+    assert history_bounds.shape == (49,)
+    assert torch.all(current_bounds[6:9] == 0.0)
+    assert torch.all(current_bounds[33:49] == 0.0)
+    assert torch.all(history_bounds[30:49] == 0.0)
+    assert torch.allclose(current_bounds[:3], torch.full((3,), 0.05))
+    assert torch.allclose(current_bounds[21:33], torch.full((12,), 0.025))
+    assert torch.allclose(history_bounds[:3], torch.full((3,), 0.20))
+    assert torch.allclose(history_bounds[18:30], torch.full((12,), 0.50))
+
+    current = torch.zeros(256, 49)
+    history = torch.zeros(8, 5, 49)
+    noisy_current = add_compact_current_proprio_noise(current, 16)
+    noisy_history = add_compact_history_proprio_noise(history, 16)
+    assert torch.all(noisy_current[:, 6:9] == 0.0)
+    assert torch.all(noisy_current[:, 33:49] == 0.0)
+    assert torch.all(noisy_history[..., 30:49] == 0.0)
+    assert noisy_current[:, 21:33].abs().max() <= 0.025 + 1e-7
+    assert noisy_history[..., 18:30].abs().max() <= 0.50 + 1e-7
+
+
 def test_scratch_contract_rejects_every_external_or_teacher_source():
     clean = TrainConfig(
         require_scratch=True,
@@ -191,6 +317,89 @@ def test_scratch_contract_rejects_every_external_or_teacher_source():
     errors = scratch_contract_errors(invalid)
     assert len(errors) == 10
     assert not initialization_manifest(invalid)["scratch_verified"]
+
+
+def test_actor_warmup_and_ramp_schedule():
+    assert actor_update_fraction(0, 500, 1000) == 0.0
+    assert actor_update_fraction(499, 500, 1000) == 0.0
+    assert actor_update_fraction(500, 500, 1000) == 0.0
+    assert actor_update_fraction(750, 500, 1000) == 0.25
+    assert actor_update_fraction(1250, 500, 1000) == 0.75
+    assert actor_update_fraction(1500, 500, 1000) == 1.0
+    assert actor_update_fraction(5000, 500, 1000) == 1.0
+    assert actor_update_fraction(500, 500, 0) == 1.0
+
+
+def test_critic_warmup_updates_critic_without_changing_actor(tmp_path: Path):
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        observation_mode="compact_motion",
+    )
+    context_layout = _context_layout()
+    adapter = SimpleNamespace(
+        step_dt=0.02,
+        num_envs=2,
+        wheel_joint_ids=WHEELS,
+        wheel_action_ids=[12, 13, 14, 15],
+        leg_action_ids=list(range(12)),
+        leg_joint_ids=list(range(12)),
+        joint_limits=torch.tensor([[-10.0, 10.0]] * NUM_JOINTS),
+        max_episode_length=1000,
+        action_scale_offset=lambda: (
+            torch.ones(NUM_ACTIONS),
+            torch.zeros(NUM_ACTIONS),
+        ),
+    )
+    trainer = SupermimicTrainer(
+        adapter,
+        layout,
+        context_layout,
+        TrainConfig(
+            device="cpu",
+            log_dir=str(tmp_path),
+            history_length=5,
+            goal_mode="body_velocity",
+            goal_length=1,
+            horizon=1,
+            wm_hidden=(8,),
+            critic_epochs=1,
+            critic_minibatches=1,
+        ),
+    )
+    batch_size = 2
+    batch: dict[str, Any] = {
+        "state": torch.zeros(batch_size, layout.state_dim),
+        "context": torch.zeros(batch_size, context_layout.context_dim),
+        "prev_action": torch.zeros(batch_size, NUM_ACTIONS),
+        "hist_state": torch.zeros(batch_size, 5, layout.state_dim),
+        "hist_prev_action": torch.zeros(batch_size, 5, NUM_ACTIONS),
+        "hist_context": torch.zeros(batch_size, 5, context_layout.context_dim),
+        "teacher_action": torch.zeros(batch_size, NUM_ACTIONS),
+        "teacher_valid": torch.zeros(batch_size, dtype=torch.bool),
+    }
+    batch["state"][:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    batch["hist_state"][:, :, layout.gravity] = batch["state"][:, layout.gravity].unsqueeze(1)
+    batch["state"][:, layout.body_height] = 0.45
+    batch["hist_state"][:, :, layout.body_height] = 0.45
+    trainer._policy_batch = lambda: batch  # type: ignore[method-assign]
+    actor_before = {
+        name: value.clone() for name, value in trainer.actor.state_dict().items()
+    }
+    critic_before = {
+        name: value.clone() for name, value in trainer.critic.state_dict().items()
+    }
+
+    metrics = trainer.update_policy(update_actor=False)
+
+    assert all(torch.isfinite(torch.tensor(value)) for value in metrics)
+    assert trainer.policy_updates == 0
+    for name, value in trainer.actor.state_dict().items():
+        assert torch.equal(value, actor_before[name])
+    assert any(
+        not torch.equal(value, critic_before[name])
+        for name, value in trainer.critic.state_dict().items()
+    )
 
 
 def test_policy_obs_and_history_shapes():
@@ -336,6 +545,274 @@ def test_world_model_forward_backward():
     assert all(p.grad is not None for p in model.parameters())
 
 
+def test_wm_core_prediction_dim_is_22():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    model = WorldModel(
+        76,
+        NUM_ACTIONS,
+        67,
+        hidden=(16,),
+        structured=True,
+        joint_pos_mask=torch.ones(NUM_JOINTS),
+        reward_aux_dim=REWARD_AUX_DIM,
+        prediction_mode="velocity22",
+        leg_joint_ids=LEGS,
+        wheel_joint_ids=WHEELS,
+    )
+    state = torch.zeros(3, layout.state_dim)
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    action = torch.zeros(3, NUM_ACTIONS)
+    context = torch.zeros(3, 67)
+
+    next_state, prediction = model(
+        state, action, context, action, return_prediction=True
+    )
+    core, auxiliary = model.split_prediction(prediction)
+
+    assert next_state.shape == (3, 76)
+    assert prediction.shape == (3, 40)
+    assert core.shape == (3, 22)
+    assert auxiliary.shape == (3, 18)
+    assert model.core_prediction_dim == 22
+    assert model.aux_prediction_dim == 18
+
+
+def test_arm_and_wheel_positions_are_not_scored():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    model = WorldModel(
+        76,
+        NUM_ACTIONS,
+        67,
+        hidden=(16,),
+        structured=True,
+        joint_pos_mask=torch.ones(NUM_JOINTS),
+        reward_aux_dim=REWARD_AUX_DIM,
+        prediction_mode="velocity22",
+        leg_joint_ids=LEGS,
+        wheel_joint_ids=WHEELS,
+    )
+    state = torch.zeros(2, layout.state_dim)
+    next_state = torch.zeros(2, layout.state_dim)
+    baseline = model.target_prediction(state, next_state)
+    changed = next_state.clone()
+    changed[:, [
+        layout.joint_pos.start + index
+        for index in list(range(16, 24)) + WHEELS
+    ]] = 7.0
+    after = model.target_prediction(state, changed)
+
+    assert torch.equal(baseline, after)
+
+
+def test_leg_q_is_integrated_from_joint_velocity():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    model = WorldModel(
+        76,
+        NUM_ACTIONS,
+        67,
+        hidden=(16,),
+        structured=True,
+        step_dt=0.02,
+        joint_pos_mask=torch.ones(NUM_JOINTS),
+        reward_aux_dim=REWARD_AUX_DIM,
+        prediction_mode="velocity22",
+        leg_joint_ids=LEGS,
+        wheel_joint_ids=WHEELS,
+    )
+    model.eval()
+    state = torch.zeros(2, layout.state_dim)
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    state[:, layout.joint_pos] = 0.1
+    state[:, layout.joint_vel] = 0.5
+    state[:, [
+        layout.joint_pos.start + index for index in range(16, 24)
+    ]] = 0.25
+    action = torch.zeros(2, NUM_ACTIONS)
+    context = torch.zeros(2, 67)
+
+    next_state = model(state, action, context, action)
+    leg_q = next_state[:, layout.joint_pos].index_select(
+        -1, torch.tensor(LEGS)
+    )
+
+    assert torch.allclose(leg_q, torch.full((2, 12), 0.11), atol=1e-6)
+    assert torch.allclose(
+        next_state[:, layout.joint_pos][:, 16:],
+        torch.full((2, 8), 0.25),
+    )
+    assert torch.allclose(
+        next_state[:, layout.joint_pos].index_select(
+            -1, torch.tensor(WHEELS)
+        ),
+        torch.zeros(2, 4),
+    )
+
+
+def test_gravity_and_height_are_integrated_not_directly_predicted():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    model = WorldModel(
+        76,
+        NUM_ACTIONS,
+        67,
+        hidden=(16,),
+        structured=True,
+        step_dt=0.02,
+        joint_pos_mask=torch.ones(NUM_JOINTS),
+        reward_aux_dim=REWARD_AUX_DIM,
+        prediction_mode="velocity22",
+        leg_joint_ids=LEGS,
+        wheel_joint_ids=WHEELS,
+    )
+    model.eval()
+    state = torch.zeros(2, layout.state_dim)
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    state[:, layout.ang_vel.start] = 0.5
+    state[:, layout.lin_vel.start + 2] = 0.2
+    state[:, layout.body_height] = 0.4
+    action = torch.zeros(2, NUM_ACTIONS)
+    context = torch.zeros(2, 67)
+
+    next_state = model(state, action, context, action)
+    expected_gravity = torch.tensor([0.0, -0.01, -1.0])
+    expected_gravity = expected_gravity / expected_gravity.norm()
+
+    assert torch.allclose(
+        next_state[:, layout.gravity],
+        expected_gravity.expand(2, -1),
+        atol=1e-6,
+    )
+    assert torch.allclose(
+        next_state[:, layout.body_height],
+        torch.full((2, 1), 0.404),
+        atol=1e-6,
+    )
+
+
+def test_auxiliary_prediction_remains_18d_and_losses_are_split():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    core = torch.zeros(2, 3, 22)
+    integrated = torch.zeros(2, 3, 16)
+    auxiliary = torch.zeros(2, 3, 18)
+    mask = torch.ones(2, 3)
+    terms = world_model_loss_components(
+        core,
+        core,
+        integrated,
+        integrated,
+        auxiliary,
+        auxiliary,
+        torch.full((22,), 0.2),
+        torch.full((16,), 0.1),
+        torch.ones(18),
+        mask,
+    )
+
+    assert auxiliary.shape[-1] == 18
+    assert set(terms) == {
+        "wm_core_delta_loss",
+        "wm_integrated_consistency_loss",
+        "wm_aux_loss",
+        "wm_total_loss",
+    }
+    assert all(value.item() == 0.0 for value in terms.values())
+    assert layout.state_dim == 76
+
+
+def test_wm22_trainer_records_split_losses(tmp_path: Path):
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        observation_mode="compact_motion",
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    context_layout = _context_layout()
+    adapter = SimpleNamespace(
+        step_dt=0.02,
+        num_envs=2,
+        wheel_joint_ids=WHEELS,
+        wheel_action_ids=[12, 13, 14, 15],
+        leg_action_ids=list(range(12)),
+        leg_joint_ids=LEGS,
+        joint_limits=torch.tensor([[-2.0, 2.0]] * NUM_JOINTS),
+        max_episode_length=1000,
+        action_scale_offset=lambda: (
+            torch.ones(NUM_ACTIONS),
+            torch.zeros(NUM_ACTIONS),
+        ),
+    )
+    trainer = SupermimicTrainer(
+        adapter,
+        layout,
+        context_layout,
+        TrainConfig(
+            device="cpu",
+            log_dir=str(tmp_path),
+            history_length=5,
+            goal_mode="body_velocity",
+            goal_length=1,
+            wm_structured=True,
+            wm_prediction_mode="velocity22",
+            wm_hidden=(8,),
+            wm_batches=1,
+            wm_batch=4,
+            wm_window=2,
+            ppo_reward_alignment=True,
+        ),
+    )
+    for i in range(4):
+        state = torch.zeros(2, layout.state_dim)
+        state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+        state[:, layout.body_height] = 0.4466
+        state[:, layout.joint_vel] = float(i) * 0.01
+        next_state = state.clone()
+        next_state[:, layout.joint_vel] += 0.01
+        action = torch.zeros(2, NUM_ACTIONS)
+        context = torch.zeros(2, context_layout.context_dim)
+        done = torch.zeros(2, dtype=torch.bool)
+        trainer.buffer.add(
+            state,
+            next_state,
+            action,
+            action,
+            context,
+            torch.zeros(2),
+            done,
+            torch.full((2,), i, dtype=torch.long),
+        )
+
+    losses, error, groups = trainer.update_world_model()
+
+    assert set(losses) == {
+        "wm_core_delta_loss",
+        "wm_integrated_consistency_loss",
+        "wm_aux_loss",
+        "wm_total_loss",
+    }
+    assert all(torch.isfinite(torch.tensor(value)) for value in losses.values())
+    assert torch.isfinite(torch.tensor(error))
+    assert all(torch.isfinite(torch.tensor(value)) for value in groups.values())
+
+
 def test_world_model_processes_action_scale_before_normalization():
     action = torch.tensor([[0.5, -0.5]])
     scale = torch.tensor([2.0, 4.0])
@@ -445,6 +922,127 @@ def test_history_actor_can_mask_held_leg_actions():
     out = actor(torch.randn(4, 83), torch.randn(4, 700))
     assert torch.allclose(out[:, :12], torch.zeros(4, 12))
     assert out[:, 12:16].abs().sum() > 0
+
+
+def test_w2_smooth_projection_keeps_leg_targets_inside_margin():
+    limits = torch.tensor([[-0.5, 0.5]] * NUM_JOINTS)
+    scales = torch.full((NUM_ACTIONS,), 0.25)
+    lower, upper = joint_limit_action_bounds(
+        limits,
+        LEGS,
+        list(range(12)),
+        NUM_ACTIONS,
+        scales,
+        action_limit=100.0,
+        safety_margin=0.1,
+    )
+    actor = HistoryActor(
+        obs_dim=49,
+        action_dim=NUM_ACTIONS,
+        history_length=5,
+        history_step_dim=49,
+        hidden=(16,),
+        action_lower=lower,
+        action_upper=upper,
+        action_projection="smooth",
+        action_projection_softness=0.05,
+    )
+    with torch.no_grad():
+        actor.actor[-1].bias.fill_(10.0)
+    output = actor(
+        torch.zeros(2, 49),
+        torch.zeros(2, 5 * 49),
+    )
+
+    safe_upper_relative = torch.full((12,), 0.4)
+    projected_relative = output[:, :12] * 0.25
+    assert torch.all(projected_relative <= safe_upper_relative + 1e-6)
+    assert torch.all(projected_relative >= -safe_upper_relative - 1e-6)
+
+
+def test_w2_smooth_projection_has_nonzero_boundary_gradient():
+    inside = torch.tensor([0.25])
+    assert torch.allclose(
+        smooth_clamp(
+            inside,
+            torch.tensor([-1.6]),
+            torch.tensor([1.6]),
+            softness=0.05,
+        ),
+        inside,
+        atol=1e-6,
+    )
+    value = torch.tensor([1.62], requires_grad=True)
+    output = smooth_clamp(
+        value,
+        torch.tensor([-1.6]),
+        torch.tensor([1.6]),
+        softness=0.05,
+    )
+    output.sum().backward()
+
+    assert value.grad is not None
+    assert torch.isfinite(value.grad).all()
+    assert value.grad.abs().sum() > 0
+
+
+def test_history_actor_exposes_raw_and_projected_action():
+    limits = torch.tensor([[-0.5, 0.5]] * NUM_JOINTS)
+    scales = torch.full((NUM_ACTIONS,), 0.25)
+    lower, upper = joint_limit_action_bounds(
+        limits,
+        LEGS,
+        list(range(12)),
+        NUM_ACTIONS,
+        scales,
+        action_limit=100.0,
+        safety_margin=0.1,
+    )
+    actor = HistoryActor(
+        obs_dim=49,
+        action_dim=NUM_ACTIONS,
+        history_length=5,
+        history_step_dim=49,
+        hidden=(16,),
+        action_lower=lower,
+        action_upper=upper,
+        action_projection="smooth",
+        action_projection_softness=0.05,
+    )
+    with torch.no_grad():
+        actor.actor[-1].bias.fill_(10.0)
+    projected, raw = actor.forward_with_raw(
+        torch.zeros(2, 49),
+        torch.zeros(2, 5 * 49),
+    )
+
+    assert torch.all(raw[:, :12] > upper[:12].unsqueeze(0))
+    assert not torch.allclose(projected, raw)
+
+
+def test_causal_action_filter_is_identity_at_alpha_one():
+    action = torch.tensor([[1.0, -2.0]])
+    previous = torch.tensor([[0.5, 0.5]])
+    assert torch.equal(
+        causal_action_filter(action, previous, alpha=1.0),
+        action,
+    )
+    assert torch.allclose(
+        causal_action_filter(action, previous, alpha=0.5),
+        torch.tensor([[0.75, -0.75]]),
+    )
+
+
+def test_wheel_action_filter_alpha_override():
+    alpha = action_filter_alpha_vector(
+        NUM_ACTIONS,
+        leg_alpha=0.85,
+        wheel_alpha=0.5,
+        wheel_action_ids=[12, 13, 14, 15],
+        device="cpu",
+    )
+    assert torch.allclose(alpha[:12], torch.full((12,), 0.85))
+    assert torch.allclose(alpha[12:], torch.full((4,), 0.5))
 
 
 def test_actor_gets_bptt_gradient_through_world_model():
@@ -705,6 +1303,51 @@ def test_replay_buffer_prioritizes_low_return_start_states():
     assert starts["teacher_valid"].all()
 
 
+def test_mixed_replay_samples_archived_high_error_windows():
+    buffer = ReplayBuffer(
+        capacity=8,
+        num_envs=2,
+        device="cpu",
+        state_dim=58,
+        action_dim=NUM_ACTIONS,
+        context_dim=67,
+    )
+    actions = torch.zeros(2, NUM_ACTIONS)
+    context = torch.zeros(2, 67)
+    done = torch.zeros(2, dtype=torch.bool)
+    for i in range(4):
+        state = torch.full((2, 58), float(i))
+        buffer.add(
+            state,
+            state,
+            actions,
+            actions,
+            context,
+            torch.zeros(2),
+            done,
+            torch.full((2,), i, dtype=torch.long),
+        )
+
+    buffer.mark_wm_errors(
+        ages=torch.tensor([[1], [2]]),
+        envs=torch.tensor([[1], [0]]),
+        transition_errors=torch.tensor([[0.1], [10.0]]),
+        quantile=0.5,
+    )
+    windows = buffer.sample_windows(
+        batch_size=8,
+        window=1,
+        sampling="mixed",
+        uniform_fraction=0.5,
+        priority_fraction=0.0,
+        archive_fraction=0.5,
+    )
+
+    assert torch.equal(windows["window_age"][4:, 0], torch.full((4,), 2))
+    assert torch.equal(windows["env"][4:, 0], torch.zeros(4, dtype=torch.long))
+    assert torch.allclose(windows["state"][4:, 0], torch.full((4, 58), 2.0))
+
+
 def test_replay_buffer_masks_done_transition():
     buffer = ReplayBuffer(
         capacity=8,
@@ -792,7 +1435,6 @@ def test_ppo_aligned_reward_and_aux_world_model():
     assert "undesired_contacts" in components
     assert "contact_forces" in components
     assert all(torch.isfinite(value).all() for value in components.values())
-
     model = WorldModel(
         state_dim=layout.state_dim,
         action_dim=NUM_ACTIONS,
@@ -805,6 +1447,325 @@ def test_ppo_aligned_reward_and_aux_world_model():
     prediction = model(state, action, context, action)
     assert prediction.shape == state.shape
     prediction.sum().backward()
+
+
+def test_ppo_aligned_reward_still_has_19_terms():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        observation_mode="compact_motion",
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    context_layout = _context_layout()
+    state = torch.zeros(2, layout.state_dim)
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    state[:, layout.body_height] = 0.4466
+    context = torch.zeros(2, context_layout.context_dim)
+    context[:, context_layout.body_pose] = torch.tensor(
+        [[0.4466, 0.0, 0.0], [0.4466, 0.0, 0.0]]
+    )
+    action = torch.zeros(2, NUM_ACTIONS)
+
+    components = velocity_reward_components(
+        state,
+        state,
+        action,
+        action,
+        context,
+        layout,
+        context_layout,
+        RewardWeights(),
+        ppo_aligned=True,
+        wheel_ids=WHEELS,
+        leg_ids=LEGS,
+        include_body_pose_tracking=False,
+    )
+
+    assert len(components) == 19
+    assert "joint_pos_limits" in components
+    assert "body_height_tracking" not in components
+
+
+def test_support_contact_penalty_only_applies_for_active_commands():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    state = torch.zeros(3, layout.state_dim)
+    state[0, layout.wheel_contact_force] = 300.0
+    state[1, layout.wheel_contact_force] = 0.0
+    state[2, layout.wheel_contact_force] = 0.0
+    command = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+
+    penalty = support_contact_penalty(state, layout, command, target_contacts=2.0)
+
+    assert penalty.shape == (3,)
+    assert penalty[0] == 0.0
+    assert penalty[1] > 0.2
+    assert penalty[2] == 0.0
+
+
+def test_analytic_leg_pd_torque_matches_closed_form_and_has_action_gradient():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    action = torch.zeros(2, NUM_ACTIONS, requires_grad=True)
+    action = action.detach().requires_grad_(True)
+    action.data[0, 0] = 2.0
+    next_state = torch.zeros(2, layout.state_dim)
+    next_state[0, layout.joint_pos][LEGS[0]] = 0.1
+    next_state[0, layout.joint_vel][LEGS[0]] = -1.0
+    scale = torch.tensor([0.25] * 12)
+
+    torque = analytic_leg_pd_torque(
+        action,
+        next_state,
+        layout,
+        leg_action_ids=list(range(12)),
+        leg_joint_ids=LEGS,
+        leg_action_scale=scale,
+        stiffness=250.0,
+        damping=6.0,
+    )
+
+    assert torque.shape == (2, 12)
+    assert torch.allclose(torque[0, 0], torch.tensor(106.0))
+    torque[:, 0].sum().backward()
+    assert action.grad is not None
+    assert torch.allclose(action.grad[0, 0], torch.tensor(62.5))
+
+
+def test_attitude_penalty_penalizes_pitch_and_xy_angular_velocity():
+    layout = StateLayout(num_joints=NUM_JOINTS, num_actions=NUM_ACTIONS)
+    state = torch.zeros(2, layout.state_dim)
+    state[0, layout.gravity] = torch.tensor(
+        [-torch.sin(torch.tensor(0.2)), 0.0, -torch.cos(torch.tensor(0.2))]
+    )
+    state[1, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    state[0, layout.ang_vel.start] = 1.0
+
+    penalty = attitude_stability_penalty(
+        state,
+        layout,
+        angular_velocity_weight=0.02,
+    )
+
+    assert torch.allclose(penalty[0], torch.tensor(0.2**2 + 0.02), atol=1e-6)
+    assert penalty[1] == 0.0
+
+
+def test_analytic_torque_override_replaces_learned_energy_slice():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        observation_mode="compact_motion",
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    context_layout = _context_layout()
+    state = torch.zeros(2, layout.state_dim)
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    state[:, layout.body_height] = 0.4466
+    state[:, layout.joint_vel] = 1.0
+    context = torch.zeros(2, context_layout.context_dim)
+    action = torch.ones(2, NUM_ACTIONS)
+    override = torch.ones(2, 12)
+
+    baseline = velocity_reward_components(
+        state,
+        state,
+        action,
+        action,
+        context,
+        layout,
+        context_layout,
+        RewardWeights(),
+        ppo_aligned=True,
+        wheel_ids=WHEELS,
+        leg_ids=LEGS,
+        include_body_pose_tracking=False,
+    )
+    analytic = velocity_reward_components(
+        state,
+        state,
+        action,
+        action,
+        context,
+        layout,
+        context_layout,
+        RewardWeights(),
+        ppo_aligned=True,
+        wheel_ids=WHEELS,
+        leg_ids=LEGS,
+        include_body_pose_tracking=False,
+        leg_torque_override=override,
+    )
+
+    assert (
+        analytic["joint_torques_l2"].mean().item()
+        < baseline["joint_torques_l2"].mean().item()
+    )
+    assert analytic["joint_power"].mean().item() < baseline["joint_power"].mean().item()
+
+
+def test_raw_out_of_limit_q_produces_negative_reward():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        observation_mode="compact_motion",
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    context_layout = _context_layout()
+    state = torch.zeros(1, layout.state_dim)
+    next_state = state.clone()
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    next_state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    state[:, layout.body_height] = 0.4466
+    next_state[:, layout.body_height] = 0.4466
+    next_state[:, [
+        layout.joint_pos.start + index for index in LEGS
+    ]] = 0.75
+    context = torch.zeros(1, context_layout.context_dim)
+    context[:, context_layout.body_pose] = torch.tensor([[0.4466, 0.0, 0.0]])
+    action = torch.zeros(1, NUM_ACTIONS)
+    limits = torch.tensor([[-0.5, 0.5]] * NUM_JOINTS)
+
+    overruns = joint_limit_overruns(next_state, layout, LEGS, limits)
+    components = velocity_reward_components(
+        state,
+        next_state,
+        action,
+        action,
+        context,
+        layout,
+        context_layout,
+        RewardWeights(),
+        ppo_aligned=True,
+        wheel_ids=WHEELS,
+        leg_ids=LEGS,
+        joint_limits=limits,
+        include_body_pose_tracking=False,
+    )
+
+    assert torch.allclose(
+        overruns["overrun"].sum(dim=-1), torch.full((1,), 3.0)
+    )
+    assert components["joint_pos_limits"].item() < 0.0
+
+
+def test_out_of_limit_reward_has_nonzero_actor_gradient():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        observation_mode="compact_motion",
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    context_layout = _context_layout()
+    actor = HistoryActor(
+        obs_dim=layout.policy_obs_dim,
+        action_dim=NUM_ACTIONS,
+        history_length=5,
+        history_step_dim=layout.history_step_dim,
+        hidden=(16, 16),
+    )
+    state = torch.zeros(2, layout.state_dim)
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    state[:, layout.body_height] = 0.4466
+    context = torch.zeros(2, context_layout.context_dim)
+    context[:, context_layout.body_pose] = torch.tensor(
+        [[0.4466, 0.0, 0.0], [0.4466, 0.0, 0.0]]
+    )
+    prev_action = torch.zeros(2, NUM_ACTIONS)
+    policy_obs = policy_obs_from_state(
+        state,
+        context,
+        prev_action,
+        layout,
+        context_layout,
+        leg_ids=LEGS,
+    )
+    history = torch.zeros(2, 5, layout.history_step_dim)
+    action = actor(policy_obs, history.flatten(1))
+    next_state = state.clone()
+    leg_pos_slice = next_state[:, [
+        layout.joint_pos.start + index for index in LEGS
+    ]]
+    leg_pos_slice = 0.6 + 0.1 * torch.nn.functional.softplus(action[:, :12])
+    next_state[:, [
+        layout.joint_pos.start + index for index in LEGS
+    ]] = leg_pos_slice
+    limits = torch.tensor([[-0.5, 0.5]] * NUM_JOINTS)
+
+    components = velocity_reward_components(
+        state,
+        next_state,
+        action,
+        prev_action,
+        context,
+        layout,
+        context_layout,
+        RewardWeights(),
+        ppo_aligned=True,
+        wheel_ids=WHEELS,
+        leg_ids=LEGS,
+        joint_limits=limits,
+        include_body_pose_tracking=False,
+    )
+    (-components["joint_pos_limits"].mean()).backward()
+
+    gradients = [
+        parameter.grad
+        for parameter in actor.parameters()
+        if parameter.grad is not None
+    ]
+    assert gradients
+    assert any(gradient.abs().sum() > 0 for gradient in gradients)
+
+
+def test_world_model_group_errors_split_physical_and_auxiliary_state():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        observation_mode="compact_motion",
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    target = torch.zeros(2, layout.state_dim)
+    prediction = target.clone()
+    prediction[:, layout.lin_vel] = 0.2
+    prediction[:, layout.ang_vel] = 0.5
+    prediction[:, layout.gravity] = 0.05
+    prediction[:, layout.joint_pos] = 0.1
+    prediction[:, layout.joint_vel] = 1.0
+    prediction[:, layout.body_height] = 0.02
+    prediction[:, layout.leg_torque] = 20.0
+    prediction[:, layout.wheel_contact_force] = 100.0
+    prediction[0, layout.reward_aux][16:18] = torch.tensor([1.0, 0.0])
+    prediction[1, layout.reward_aux][16:18] = torch.tensor([3.0, 0.0])
+
+    groups = world_model_group_errors(prediction, target, layout)
+
+    assert set(groups) == {
+        "base_lin_vel_rmse",
+        "base_ang_vel_rmse",
+        "gravity_rmse",
+        "joint_pos_rmse",
+        "joint_vel_rmse",
+        "body_height_rmse",
+        "leg_torque_rmse",
+        "wheel_contact_force_rmse",
+        "contact_count_error",
+    }
+    assert abs(groups["base_lin_vel_rmse"] - 0.2) < 1e-6
+    assert abs(groups["base_ang_vel_rmse"] - 0.5) < 1e-6
+    assert abs(groups["gravity_rmse"] - 0.05) < 1e-6
+    assert abs(groups["joint_pos_rmse"] - 0.1) < 1e-6
+    assert abs(groups["joint_vel_rmse"] - 1.0) < 1e-6
+    assert abs(groups["body_height_rmse"] - 0.02) < 1e-6
+    assert abs(groups["leg_torque_rmse"] - 20.0) < 1e-6
+    assert abs(groups["wheel_contact_force_rmse"] - 100.0) < 1e-6
+    assert abs(groups["contact_count_error"] - 1.0) < 1e-6
 
 
 def test_termination_gradient_is_finite_at_upright():

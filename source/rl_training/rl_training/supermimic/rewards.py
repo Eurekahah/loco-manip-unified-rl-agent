@@ -73,6 +73,110 @@ def _track_ang_vel(command: torch.Tensor, ang_vel: torch.Tensor) -> torch.Tensor
     return torch.exp(-error / 0.2)
 
 
+def joint_limit_overruns(
+    next_state: torch.Tensor,
+    layout: StateLayout,
+    leg_ids: Sequence[int],
+    joint_limits: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+    """Raw leg joint-limit overruns before any rollout-state clamp."""
+    leg_index = torch.as_tensor(
+        list(leg_ids), device=next_state.device, dtype=torch.long
+    )
+    raw_leg_q = layout.split(next_state)["joint_pos"].index_select(-1, leg_index)
+    limits = joint_limits.to(device=next_state.device).index_select(0, leg_index)
+    lower = (limits[:, 0].unsqueeze(0) - raw_leg_q).clamp_min(0.0)
+    upper = (raw_leg_q - limits[:, 1].unsqueeze(0)).clamp_min(0.0)
+    overrun = lower + upper
+    return {
+        "raw_leg_q": raw_leg_q,
+        "lower": lower,
+        "upper": upper,
+        "overrun": overrun,
+        "overrun_fraction": overrun.gt(0.0).any(dim=-1).float(),
+    }
+
+
+def support_contact_penalty(
+    next_state: torch.Tensor,
+    layout: StateLayout,
+    command: torch.Tensor,
+    target_contacts: float = 2.0,
+    softness: float = 2.0,
+    active_command_threshold: float = 0.1,
+) -> torch.Tensor:
+    """Penalize missing multi-wheel support when a nonzero command is active.
+
+    Uses the differentiable wheel-force auxiliary slice. Returns a non-negative
+    per-sample quantity; the caller applies the negative reward weight.
+    """
+    if layout.reward_aux_dim == 0:
+        raise ValueError("support-contact penalty requires reward auxiliaries")
+    forces = layout.split(next_state)["reward_aux"][..., 12:16]
+    soft_count = torch.sigmoid((forces - 1.0) / max(float(softness), 1e-6)).sum(
+        dim=-1
+    )
+    active = (
+        command.abs().amax(dim=-1) > float(active_command_threshold)
+    ).to(forces.dtype)
+    missing = (float(target_contacts) - soft_count).clamp_min(0.0)
+    return missing.square() * active
+
+
+def analytic_leg_pd_torque(
+    action: torch.Tensor,
+    next_state: torch.Tensor,
+    layout: StateLayout,
+    leg_action_ids: Sequence[int],
+    leg_joint_ids: Sequence[int],
+    leg_action_scale: torch.Tensor,
+    stiffness: float = 250.0,
+    damping: float = 6.0,
+) -> torch.Tensor:
+    """Analytic leg PD torque from policy actions and the predicted state.
+
+    The leg actions are joint-position offsets around the default pose. Since
+    ``layout.joint_pos`` is also relative to that default pose, the default
+    cancels in ``target - q``. This supplies an accurate differentiable energy
+    signal instead of asking the world-model auxiliary head to supply one.
+    """
+    if len(leg_action_ids) != len(leg_joint_ids):
+        raise ValueError("leg action and joint id lists must have equal length")
+    action_ids = torch.as_tensor(
+        list(leg_action_ids), device=action.device, dtype=torch.long
+    )
+    joint_ids = torch.as_tensor(
+        list(leg_joint_ids), device=next_state.device, dtype=torch.long
+    )
+    if leg_action_scale.numel() != len(leg_action_ids):
+        raise ValueError(
+            "leg_action_scale must contain one value per leg action: "
+            f"{leg_action_scale.numel()} != {len(leg_action_ids)}"
+        )
+    scale = leg_action_scale.to(device=action.device, dtype=action.dtype)
+    target_delta = action.index_select(-1, action_ids) * scale
+    joint_pos = next_state[..., layout.joint_pos].index_select(-1, joint_ids)
+    joint_vel = next_state[..., layout.joint_vel].index_select(-1, joint_ids)
+    return stiffness * (target_delta - joint_pos) - damping * joint_vel
+
+
+def attitude_stability_penalty(
+    next_state: torch.Tensor,
+    layout: StateLayout,
+    angular_velocity_weight: float = 0.02,
+) -> torch.Tensor:
+    """Differentiable pitch/roll and roll-pitch-rate cost for imagined states."""
+    s = layout.split(next_state)
+    pitch = pitch_from_gravity(s["gravity"])
+    roll = roll_from_gravity(s["gravity"])
+    angular_velocity = s["ang_vel"][..., :2].square().sum(dim=-1)
+    return (
+        pitch.square()
+        + roll.square()
+        + float(angular_velocity_weight) * angular_velocity
+    )
+
+
 def termination_prob(
     state: torch.Tensor,
     layout: StateLayout,
@@ -129,6 +233,7 @@ def _ppo_reward_components(
     leg_ids: Sequence[int] | None,
     joint_limits: torch.Tensor | None,
     include_body_pose_tracking: bool = True,
+    leg_torque_override: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     if layout.reward_aux_dim == 0:
         raise ValueError("PPO-aligned reward requires reward auxiliary state")
@@ -211,6 +316,13 @@ def _ppo_reward_components(
 
     aux = nxt["reward_aux"]
     torque = aux[..., :12]
+    if leg_torque_override is not None:
+        if leg_torque_override.shape != torque.shape:
+            raise ValueError(
+                "leg_torque_override must match the 12-D leg torque slice: "
+                f"{tuple(leg_torque_override.shape)} != {tuple(torque.shape)}"
+            )
+        torque = leg_torque_override
     wheel_force = aux[..., 12:16]
     undesired = aux[..., 16]
     base_contact = aux[..., 17]
@@ -223,11 +335,13 @@ def _ppo_reward_components(
 
     limits_penalty = torch.zeros_like(track_lin)
     if joint_limits is not None:
-        limits = joint_limits.index_select(0, leg_index)
-        joint_pos_leg = leg_pos
-        lower = (limits[:, 0].unsqueeze(0) - joint_pos_leg).clamp_min(0.0)
-        upper = (joint_pos_leg - limits[:, 1].unsqueeze(0)).clamp_min(0.0)
-        limits_penalty = (lower + upper).sum(dim=-1)
+        overruns = joint_limit_overruns(
+            next_state,
+            layout,
+            leg_ids,
+            joint_limits,
+        )
+        limits_penalty = overruns["overrun"].sum(dim=-1)
 
     terminate = termination_prob(next_state, layout)
     action_rate = (action - prev_action).square().sum(dim=-1)
@@ -289,6 +403,7 @@ def velocity_reward(
     leg_ids: Sequence[int] | None = None,
     joint_limits: torch.Tensor | None = None,
     include_body_pose_tracking: bool = True,
+    leg_torque_override: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Per-step reward used by imagined rollouts."""
     return sum(
@@ -307,6 +422,7 @@ def velocity_reward(
             leg_ids=leg_ids,
             joint_limits=joint_limits,
             include_body_pose_tracking=include_body_pose_tracking,
+            leg_torque_override=leg_torque_override,
         ).values()
     )
 
@@ -327,6 +443,7 @@ def velocity_reward_components(
     leg_ids: Sequence[int] | None = None,
     joint_limits: torch.Tensor | None = None,
     include_body_pose_tracking: bool = True,
+    leg_torque_override: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Return weighted reward terms for diagnostics and logging."""
     if ppo_aligned:
@@ -344,7 +461,10 @@ def velocity_reward_components(
             leg_ids,
             joint_limits,
             include_body_pose_tracking,
+            leg_torque_override,
         )
+    if leg_torque_override is not None:
+        raise ValueError("leg_torque_override requires ppo_aligned=True")
 
     current = layout.split(state)
     nxt = layout.split(next_state)
@@ -389,6 +509,8 @@ def velocity_reward_components(
 
 __all__ = [
     "RewardWeights",
+    "joint_limit_overruns",
+    "support_contact_penalty",
     "termination_prob",
     "velocity_reward",
     "velocity_reward_components",
