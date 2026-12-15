@@ -130,6 +130,22 @@ parser.add_argument(
     default=True,
     help="是否启用 M20 轮/腿动作项的静止低速滤波（默认启用，便于 A/B 对比）",
 )
+parser.add_argument(
+    "--terrain-type",
+    default=None,
+    help="只评测一个生成的 sub-terrain，例如 flat、random_rough、boxes。",
+)
+parser.add_argument(
+    "--difficulty-range",
+    default=None,
+    help="覆盖固定地形难度，格式 'low,high'。",
+)
+parser.add_argument(
+    "--center-reset",
+    action="store_true",
+    default=False,
+    help="reset 到地形中心，并清零初始姿态和速度。",
+)
 # append RSL-RL cli arguments / AppLauncher cli args
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
@@ -232,6 +248,45 @@ def _configure_low_speed_filter(action_cfg, enabled: bool) -> bool:
     return True
 
 
+def _configure_eval_terrain(env_cfg, args) -> None:
+    """Pin one terrain category and an optional center reset for comparable eval."""
+    generator = env_cfg.scene.terrain.terrain_generator
+    if args.terrain_type is not None:
+        if generator is None:
+            raise ValueError("--terrain-type requires a generated terrain task.")
+        if args.terrain_type not in generator.sub_terrains:
+            raise ValueError(
+                f"terrain {args.terrain_type!r} not found; available="
+                f"{list(generator.sub_terrains.keys())}"
+            )
+        selected = generator.sub_terrains[args.terrain_type]
+        selected.proportion = 1.0
+        generator.sub_terrains = {args.terrain_type: selected}
+        generator.num_rows = 1
+        generator.num_cols = 1
+        generator.curriculum = False
+
+    if args.difficulty_range is not None:
+        if generator is None:
+            raise ValueError("--difficulty-range requires a generated terrain task.")
+        low, high = (float(value) for value in args.difficulty_range.split(","))
+        if not 0.0 <= low <= high <= 1.0:
+            raise ValueError("--difficulty-range must satisfy 0 <= low <= high <= 1.")
+        generator.difficulty_range = (low, high)
+
+    if args.center_reset:
+        reset_term = getattr(env_cfg.events, "randomize_reset_base", None)
+        if reset_term is None:
+            raise ValueError("--center-reset requires randomize_reset_base.")
+        pose_range = reset_term.params["pose_range"]
+        for key in ("x", "y", "z", "roll", "pitch", "yaw"):
+            pose_range[key] = (0.0, 0.0)
+        velocity_range = reset_term.params.get("velocity_range")
+        if velocity_range is not None:
+            for key in tuple(velocity_range):
+                velocity_range[key] = (0.0, 0.0)
+
+
 @hydra_task_config(args_cli.task, args_cli.agent)
 def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     """固定命令滚动一批 env，打印并（可选）保存统计。"""
@@ -264,6 +319,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         env_cfg.scene.terrain.terrain_generator.num_rows = 5
         env_cfg.scene.terrain.terrain_generator.num_cols = 5
         env_cfg.scene.terrain.terrain_generator.curriculum = False
+    _configure_eval_terrain(env_cfg, args_cli)
     _configure_arm_command(env_cfg, args_cli.arm_mode)
 
     # create isaac environment
@@ -288,6 +344,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
 
     term = unwrapped.command_manager.get_term("base_velocity")
     body_term = unwrapped.command_manager.get_term("body_pose")
+    try:
+        ee_term = unwrapped.command_manager.get_term("ee_pose")
+    except ValueError:
+        ee_term = None
     body_resample_original = body_term._resample_command
     # 回合 reset 也不重采样（每个 step 前还会重写一次命令缓冲，双保险）
     term._resample_command = lambda env_ids: None  # noqa: ARG005
@@ -364,6 +424,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         ep_len = torch.zeros(n_envs, device=device)
         err_xy_sum = torch.zeros(n_envs, device=device)
         err_yaw_sum = torch.zeros(n_envs, device=device)
+        height_err_sum = torch.zeros((), device=device)
+        pitch_err_sum = torch.zeros((), device=device)
+        ee_pos_err_sum = torch.zeros((), device=device)
+        ee_orn_err_sum = torch.zeros((), device=device)
+        metric_samples = 0
         ep_returns: list[float] = []
         ep_lengths: list[float] = []
         steps_xy: list[torch.Tensor] = []
@@ -416,6 +481,20 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
                 body_term.command[:] = body_t
             with torch.inference_mode():
                 obs, rew, dones, _ = env.step(policy(obs))
+            body_metrics = getattr(body_term, "metrics", {})
+            height_metric = body_metrics.get("height_error_mean")
+            pitch_metric = body_metrics.get("pitch_error_mean")
+            if isinstance(height_metric, torch.Tensor) and isinstance(pitch_metric, torch.Tensor):
+                height_err_sum += height_metric.float().mean()
+                pitch_err_sum += pitch_metric.float().mean()
+            if ee_term is not None:
+                ee_metrics = getattr(ee_term, "metrics", {})
+                ee_pos_metric = ee_metrics.get("position_error")
+                ee_orn_metric = ee_metrics.get("orientation_error")
+                if isinstance(ee_pos_metric, torch.Tensor) and isinstance(ee_orn_metric, torch.Tensor):
+                    ee_pos_err_sum += ee_pos_metric.float().mean()
+                    ee_orn_err_sum += ee_orn_metric.float().mean()
+            metric_samples += 1
             ret += rew
             ep_len += 1.0
             err_xy_sum += err_xy
@@ -512,6 +591,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             ),
             "err_vel_xy": float(torch.stack(steps_xy).mean()),
             "err_vel_yaw": float(torch.stack(steps_yaw).mean()),
+            "body_height_error_m": float(height_err_sum / max(metric_samples, 1)),
+            "body_pitch_error_rad": float(pitch_err_sum / max(metric_samples, 1)),
+            "ee_position_error_m": float(ee_pos_err_sum / max(metric_samples, 1)),
+            "ee_orientation_error_rad": float(ee_orn_err_sum / max(metric_samples, 1)),
             "disp_xy": disp_xy,
             "disp_yaw": disp_yaw,
             "termination_rate": {k: (v / n_ep if n_ep else None) for k, v in term_counts.items()},
@@ -529,6 +612,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             + "  "
             f"episodes={n_ep}  ep_return={_fmt(row['ep_return'])}  ep_len={_fmt(row['ep_length'], '.1f')}  "
             f"err_xy={row['err_vel_xy']:.4f}  err_yaw={row['err_vel_yaw']:.4f}  "
+            f"height_err={row['body_height_error_m']:.4f}m  pitch_err={row['body_pitch_error_rad']:.4f}rad  "
+            f"ee_pos={row['ee_position_error_m']:.4f}m  "
             f"disp_xy={row['disp_xy']:.3f}m  disp_yaw={row['disp_yaw']:.3f}rad  "
             f"摔倒={sum(term_counts.get(k, 0) for k in ('bad_orientation_2', 'root_height_below_minimum')) / max(n_ep, 1):.4f}"
         )
