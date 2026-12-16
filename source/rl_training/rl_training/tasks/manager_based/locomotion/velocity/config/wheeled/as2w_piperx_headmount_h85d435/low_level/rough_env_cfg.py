@@ -592,11 +592,12 @@ class AS2WPiperXH85D435RoughRetrainHybridStairsEnvCfg(
         _configure_retrain_commands(self, pure_axis_sampling=True)
         stair_names = ("pyramid_stairs", "pyramid_stairs_inv")
         self.commands.base_velocity.stair_terrain_names = stair_names
-        self.commands.base_velocity.stair_lin_vel_x_range = (0.2, 0.6)
+        self.commands.base_velocity.stair_lin_vel_x_range = (0.2, 0.4)
         self.commands.body_pose.stair_terrain_names = stair_names
         self.commands.body_pose.stair_height = _PROFILE.default_base_height
         self.commands.body_pose.stair_pitch = 0.0
         self.commands.body_pose.stair_roll = 0.0
+        self.commands.ee_pose.stair_terrain_names = stair_names
         self.curriculum.disturbance_levels_fall_gated.params["initial_scale"] = 1.0
 
 

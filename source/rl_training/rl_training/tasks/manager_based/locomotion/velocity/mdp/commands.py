@@ -602,22 +602,45 @@ class HeightInvariantEECommand(mdp.UniformPoseCommand):
         # 用"混合比例"而不是"默认位姿常数"的理由：默认位姿逐环境不同（reset 随机会让
         # 仰角 std≈7.6°、方位 std≈42°，见 probe_ee_default_pose.py），常数区间只能近似，
         # 而混合逐环境精确；同时 s3 严格等于原有采样分布，不会引入新的分布偏移。
-        blend_pos = float(getattr(self.cfg, "target_blend_pos", 1.0))
-        blend_orn = float(getattr(self.cfg, "target_blend_orn", 1.0))
-        if blend_pos < 1.0 or blend_orn < 1.0:
+        n = len(env_ids)
+        blend_pos = torch.full(
+            (n, 1),
+            float(getattr(self.cfg, "target_blend_pos", 1.0)),
+            device=self.device,
+        )
+        blend_orn = torch.full(
+            (n, 1),
+            float(getattr(self.cfg, "target_blend_orn", 1.0)),
+            device=self.device,
+        )
+        terrain_names = _terrain_names_for_envs(
+            self._env,
+            env_ids,
+            tuple(getattr(self.cfg, "stair_terrain_names", ())),
+        )
+        if terrain_names is not None:
+            stair_mask = torch.tensor(
+                [name in self.cfg.stair_terrain_names for name in terrain_names],
+                dtype=torch.bool,
+                device=self.device,
+            )
+            blend_pos[stair_mask] = 0.0
+            blend_orn[stair_mask] = 0.0
+        if torch.any(blend_pos < 1.0) or torch.any(blend_orn < 1.0):
             start = self.pose_start_b[env_ids]
             end = self.pose_end_b[env_ids]
             blended = end.clone()
-            if blend_pos < 1.0:
-                blended[:, :3] = start[:, :3] + blend_pos * (end[:, :3] - start[:, :3])
-            if blend_orn < 1.0:
+            if torch.any(blend_pos < 1.0):
+                blended[:, :3] = start[:, :3] + blend_pos * (
+                    end[:, :3] - start[:, :3]
+                )
+            if torch.any(blend_orn < 1.0):
                 blended[:, 3:] = quat_slerp_batch(start[:, 3:], end[:, 3:], blend_orn)
             self.pose_end_b[env_ids] = blended
 
         # self.pose_end_b[:,:] = torch.tensor([0.6, 0, 0.1, 0.5,0.5,0.5,0.5],device=self.device)
  
         # 4. 采样本段轨迹的跟踪时长 T_traj，余下时间保持不动 ，并重置计时器
-        n = len(env_ids)
         self.T_traj[env_ids] = torch.empty(n, device=self.device).uniform_(*self.cfg.ranges.T_traj)
         self.elapsed_time[env_ids] = 0.0
         # self.pose_command_b[env_ids]= torch.cat([torch.tensor([[0.8, 0.0, 0.3]], device=self.device), torch.tensor([[0.5, 0.5, 0.5, 0.5]], device=self.device)], dim=-1)
@@ -1064,6 +1087,9 @@ class HeightInvariantEECommandCfg(mdp.UniformPoseCommandCfg):
 
     target_blend_orn: float = 1.0
     """姿态混合比例 ∈ [0, 1]；1.0 = 原行为。"""
+
+    stair_terrain_names: tuple[str, ...] = ()
+    """Terrain categories that keep the EE target at the current pose."""
 
     # ── B2-①：EE 目标的**可达性过滤**（DEF-049 / DEF-054 的遗留主犯）──────────
     # 只查"笛卡尔碰撞盒 + 地面高度"会采到关节超程的目标 ⇒ IK 到不了 ⇒ PD 一直顶

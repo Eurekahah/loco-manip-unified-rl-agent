@@ -645,3 +645,23 @@ log: logs/remote/hybrid_stairs_635.log
 ```
 
 首批实测约 `3.8 s/iteration`，预计 `2026-12-16 17:25` 左右完成。
+
+第一轮 Hybrid 完成后发现：
+
+- 平地、rough、上下坡、boxes 的 5D 跟踪正常；
+- 下楼梯可前进约 `3.1 m`；
+- 上楼梯只前进约 `0.35 m`，未真正爬上台阶。
+
+修正措施：
+
+- 楼梯上的 EE 目标也固定为当前位姿，避免机械臂随机运动干扰爬楼；
+- 楼梯 `vx` 范围从 `0.2-0.6` 收窄到 `0.2-0.4 m/s`；
+- 从第一轮 Hybrid `model_3999.pt` 继续补训 2000 iterations。
+
+修正训练：
+
+```text
+host: 635
+pid: 44378
+log: logs/remote/hybrid_stairs_fix_635.log
+```
