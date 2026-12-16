@@ -179,9 +179,9 @@ TASKS = {
     },
     "h85d435_hybrid_stairs": {
         "task": "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Hybrid-Stairs-v0",
-        "run": "local_h85d435_hybrid_stairs_4000",
+        "run": "local_h85d435_hybrid_stairs_resetfix_6000",
         "experiment": "history_anchor_as2w_piperx_headmount_h85d435_hybrid",
-        "iterations": 4000,
+        "iterations": 6000,
         "resume_checkpoint": (
             "logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/"
             "2026-12-16_remote_hard_final/model_3999.pt"

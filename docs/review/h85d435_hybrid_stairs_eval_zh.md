@@ -80,3 +80,37 @@ logs/eval/hybrid_stairs/diagnostic_up_stairs_vx03.mp4
 3. 逐步加入 rough/slope/boxes，并把非楼梯 5D 比例从低到高恢复；
 4. 先通过上楼梯 `vx=0.3 m/s`、前进≥2.5 m 的门槛，再扩展多地形训练；
 5. 若必须从 Hard 出发，加入楼梯专家蒸馏/回放约束，防止楼梯协调能力遗忘。
+
+## Reset / 课程修正版（2026-12-16）
+
+根据首轮失败诊断，重新调整训练配置：
+
+- reset 的 `x/y` 恢复为 `(0, 0)`，roll/pitch 收窄到 `±0.05`，避免在
+  `1.5 m` 楼梯平台边缘出生；
+- 取消固定 level 6，所有环境从 `0-4` 随机初始地形等级开始；
+- 移除 boxes，保留 40% 楼梯占比；
+- 地形比例调整为 `15% flat + 25% rough + 10% up slope + 10% down slope
+  + 20% up stairs + 20% down stairs`；
+- 继续从 Old Hard `model_3999.pt` 热启动，不使用专用楼梯 checkpoint。
+
+关于“没摔倒但卡住”的课程逻辑：
+
+- `stair_terrain_levels_fall_gated` 除摔倒降级外，已有 progress-fail 降级；
+- 理论距离 `required = ||cmd_xy|| * max_episode_length_s`；
+- 若 `required > 0.2 m` 且实际位移小于
+  `min(required * 0.25, 1.0 m)`，则降低该环境地形等级；
+- 对 `vx=0.3 m/s`、20 秒回合，降级阈值是 `1.0 m`；
+- 上一轮结束后上楼梯等级约 `3.83`，其他地形约 `6`，说明该降级逻辑确实生效。
+
+新训练：
+
+```text
+host: 635
+pid: 53089
+iterations: 6000
+num_envs: 4096
+seed: 42
+log: logs/remote/hybrid_stairs_resetfix_noboxes_635.log
+```
+
+启动后初期 mean terrain level 约 `1.93`，速度约 `3.5-3.7 s/iteration`。

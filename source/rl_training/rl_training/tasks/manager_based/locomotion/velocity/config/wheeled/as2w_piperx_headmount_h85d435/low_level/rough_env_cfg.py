@@ -156,11 +156,11 @@ def _rough_terrain_importer(
 
 
 def _hybrid_stair_terrain_importer():
-    """Mixed stairs/rough/slope/boxes terrain for the hybrid retrain."""
+    """Mixed stairs/rough/slope terrain for the hybrid retrain."""
     sub_terrains = {
-        "flat": terrain_gen.MeshPlaneTerrainCfg(proportion=0.10, size=(8.0, 8.0)),
+        "flat": terrain_gen.MeshPlaneTerrainCfg(proportion=0.15, size=(8.0, 8.0)),
         "random_rough": terrain_gen.HfRandomUniformTerrainCfg(
-            proportion=0.20,
+            proportion=0.25,
             noise_range=(0.01, 0.05),
             noise_step=0.01,
             border_width=0.25,
@@ -177,12 +177,6 @@ def _hybrid_stair_terrain_importer():
             platform_width=2.0,
             border_width=0.25,
         ),
-        "boxes": terrain_gen.MeshRandomGridTerrainCfg(
-            proportion=0.10,
-            grid_width=0.45,
-            grid_height_range=(0.03, 0.10),
-            platform_width=2.0,
-        ),
         "pyramid_stairs_inv": _pyramid_stairs(
             0.20,
             (0.03, 0.08),
@@ -196,7 +190,7 @@ def _hybrid_stair_terrain_importer():
     }
     generator = _stair_terrain_generator(sub_terrains)
     importer = _stair_terrain_importer(generator)
-    importer.max_init_terrain_level = 6
+    importer.max_init_terrain_level = 4
     return importer
 
 
@@ -580,12 +574,12 @@ class AS2WPiperXH85D435RoughRetrainMainContinuationEnvCfg(
 class AS2WPiperXH85D435RoughRetrainHybridStairsEnvCfg(
     _H85D435RoughRetrainBaseEnvCfg
 ):
-    """Hybrid terrain with simplified vx-only stairs and 5D elsewhere."""
+    """Hybrid terrain with centered spawns and simplified vx-only stairs."""
 
     scene: H85D435HybridTerrainSceneCfg = H85D435HybridTerrainSceneCfg(
         num_envs=4096, env_spacing=2.5
     )
-    initial_terrain_level: int | None = 6
+    initial_terrain_level: int | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -599,6 +593,13 @@ class AS2WPiperXH85D435RoughRetrainHybridStairsEnvCfg(
         self.commands.body_pose.stair_roll = 0.0
         self.commands.ee_pose.stair_terrain_names = stair_names
         self.curriculum.disturbance_levels_fall_gated.params["initial_scale"] = 1.0
+        # Stair platforms are only 1.5 m wide. Keep every hybrid environment on
+        # its generated tile center instead of inheriting the rough +-0.8 m spawn.
+        pose_range = self.events.randomize_reset_base.params["pose_range"]
+        pose_range["x"] = (0.0, 0.0)
+        pose_range["y"] = (0.0, 0.0)
+        pose_range["roll"] = (-0.05, 0.05)
+        pose_range["pitch"] = (-0.05, 0.05)
 
 
 def _configure_play(cfg, difficulty_range: tuple[float, float]) -> None:

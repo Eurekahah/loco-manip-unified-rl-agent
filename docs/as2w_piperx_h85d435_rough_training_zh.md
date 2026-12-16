@@ -679,3 +679,22 @@ log: logs/remote/hybrid_stairs_fix_635.log
 ```text
 docs/review/h85d435_hybrid_stairs_eval_zh.md
 ```
+
+### Hybrid Reset-Fix 训练（2026-12-16 晚）
+
+修正项：
+
+- 所有混合地形 reset 到 tile 中心，x/y=0、roll/pitch ±0.05；
+- 初始地形从 0-4 档随机开始，不再固定 level 6；
+- 移除 boxes；保留 40% 楼梯和 60% 多地形；
+- 从 Old Hard `model_3999.pt` 重新启动，不使用专用楼梯 checkpoint。
+
+训练：
+
+```text
+host: 635
+pid: 53089
+iterations: 6000
+run_name: remote_hybrid_stairs_resetfix_noboxes_6000
+log: logs/remote/hybrid_stairs_resetfix_noboxes_635.log
+```
