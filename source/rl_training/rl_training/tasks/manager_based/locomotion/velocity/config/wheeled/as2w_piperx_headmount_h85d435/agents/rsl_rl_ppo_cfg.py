@@ -190,3 +190,21 @@ class AS2WPiperXH85D435RoughRetrainMainContinuationPPORunnerCfg(
         super().__post_init__()
         self.algorithm.learning_rate = 1.0e-4
         self.algorithm.constraint_coef_schedule = (0.065, 0.10, 0, 7000)
+
+
+@configclass
+class AS2WPiperXH85D435RoughRetrainHybridStairsPPORunnerCfg(
+    AS2WPiperXH85D435RoughRetrainPPORunnerCfg
+):
+    """Add stairs to the multi-terrain retrain while simplifying stair commands."""
+
+    experiment_name = "history_anchor_as2w_piperx_headmount_h85d435_hybrid"
+    max_iterations = 4000
+    save_interval = 100
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.policy.init_noise_std = 0.15
+        self.policy.max_noise_std = 0.35
+        self.algorithm.learning_rate = 8.0e-5
+        self.algorithm.constraint_coef_schedule = (0.10, 0.10, 0, 4000)

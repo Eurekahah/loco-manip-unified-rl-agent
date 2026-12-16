@@ -177,6 +177,17 @@ TASKS = {
         "resume_from_previous": "h85d435_rough_retrain_main_continuation",
         "reset_iteration": True,
     },
+    "h85d435_hybrid_stairs": {
+        "task": "History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Hybrid-Stairs-v0",
+        "run": "local_h85d435_hybrid_stairs_4000",
+        "experiment": "history_anchor_as2w_piperx_headmount_h85d435_hybrid",
+        "iterations": 4000,
+        "resume_checkpoint": (
+            "logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/"
+            "2026-12-16_remote_hard_final/model_3999.pt"
+        ),
+        "reset_iteration": True,
+    },
 }
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -539,7 +550,8 @@ def parse_args() -> argparse.Namespace:
             "h85d435_rough_main_resume,h85d435_rough_hard_resume,"
             "h85d435_rough_axis,h85d435_rough_hard_axis,"
             "h85d435_rough_retrain_easy,h85d435_rough_retrain_main,"
-            "h85d435_rough_retrain_main_continuation,h85d435_rough_retrain_hard"
+            "h85d435_rough_retrain_main_continuation,h85d435_rough_retrain_hard,"
+            "h85d435_hybrid_stairs"
         ),
     )
     parser.add_argument("--num-envs", type=int, default=4096)

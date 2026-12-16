@@ -38,6 +38,7 @@ from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_pip
     H85D435StairRewardsCfg,
     H85D435StairTerminationsCfg,
     _H85D435StairBaseEnvCfg,
+    _pyramid_stairs,
 )
 from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_piperx.low_level.stair_curriculum import (
     disturbance_levels_fall_gated,
@@ -154,6 +155,51 @@ def _rough_terrain_importer(
     return importer
 
 
+def _hybrid_stair_terrain_importer():
+    """Mixed stairs/rough/slope/boxes terrain for the hybrid retrain."""
+    sub_terrains = {
+        "flat": terrain_gen.MeshPlaneTerrainCfg(proportion=0.10, size=(8.0, 8.0)),
+        "random_rough": terrain_gen.HfRandomUniformTerrainCfg(
+            proportion=0.20,
+            noise_range=(0.01, 0.05),
+            noise_step=0.01,
+            border_width=0.25,
+        ),
+        "hf_pyramid_slope": terrain_gen.HfPyramidSlopedTerrainCfg(
+            proportion=0.10,
+            slope_range=(0.0, 0.40),
+            platform_width=2.0,
+            border_width=0.25,
+        ),
+        "hf_pyramid_slope_inv": terrain_gen.HfInvertedPyramidSlopedTerrainCfg(
+            proportion=0.10,
+            slope_range=(0.0, 0.40),
+            platform_width=2.0,
+            border_width=0.25,
+        ),
+        "boxes": terrain_gen.MeshRandomGridTerrainCfg(
+            proportion=0.10,
+            grid_width=0.45,
+            grid_height_range=(0.03, 0.10),
+            platform_width=2.0,
+        ),
+        "pyramid_stairs_inv": _pyramid_stairs(
+            0.20,
+            (0.03, 0.08),
+            inverted=True,
+        ),
+        "pyramid_stairs": _pyramid_stairs(
+            0.20,
+            (0.03, 0.07),
+            inverted=False,
+        ),
+    }
+    generator = _stair_terrain_generator(sub_terrains)
+    importer = _stair_terrain_importer(generator)
+    importer.max_init_terrain_level = 6
+    return importer
+
+
 @configclass
 class H85D435RoughSceneCfg(HeadMountSceneCfg):
     robot = AS2W_PIPERX_HEADMOUNT_H85D435_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
@@ -197,6 +243,11 @@ class H85D435RoughHardSceneCfg(H85D435RoughSceneCfg):
         box_height=(0.03, 0.10),
         max_init_terrain_level=2,
     )
+
+
+@configclass
+class H85D435HybridTerrainSceneCfg(H85D435RoughSceneCfg):
+    terrain = _hybrid_stair_terrain_importer()
 
 
 @configclass
@@ -522,6 +573,30 @@ class AS2WPiperXH85D435RoughRetrainMainContinuationEnvCfg(
 
     def __post_init__(self):
         super().__post_init__()
+        self.curriculum.disturbance_levels_fall_gated.params["initial_scale"] = 1.0
+
+
+@configclass
+class AS2WPiperXH85D435RoughRetrainHybridStairsEnvCfg(
+    _H85D435RoughRetrainBaseEnvCfg
+):
+    """Hybrid terrain with simplified vx-only stairs and 5D elsewhere."""
+
+    scene: H85D435HybridTerrainSceneCfg = H85D435HybridTerrainSceneCfg(
+        num_envs=4096, env_spacing=2.5
+    )
+    initial_terrain_level: int | None = 6
+
+    def __post_init__(self):
+        super().__post_init__()
+        _configure_retrain_commands(self, pure_axis_sampling=True)
+        stair_names = ("pyramid_stairs", "pyramid_stairs_inv")
+        self.commands.base_velocity.stair_terrain_names = stair_names
+        self.commands.base_velocity.stair_lin_vel_x_range = (0.2, 0.6)
+        self.commands.body_pose.stair_terrain_names = stair_names
+        self.commands.body_pose.stair_height = _PROFILE.default_base_height
+        self.commands.body_pose.stair_pitch = 0.0
+        self.commands.body_pose.stair_roll = 0.0
         self.curriculum.disturbance_levels_fall_gated.params["initial_scale"] = 1.0
 
 

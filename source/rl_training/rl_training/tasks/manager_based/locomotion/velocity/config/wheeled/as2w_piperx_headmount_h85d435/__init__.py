@@ -40,6 +40,8 @@ Tasks:
   final rough hardening with boxes and the same mixed command distribution.
 * ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-Main-Continuation-v0``
   - emergency Main continuation with terrain level and disturbance reconstructed.
+* ``History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Hybrid-Stairs-v0`` -
+  stairs plus rough/slope/boxes, with vx-only commands on stairs and 5D elsewhere.
 """
 
 import gymnasium as gym
@@ -358,6 +360,22 @@ gym.register(
         "rsl_rl_cfg_entry_point": (
             f"{agents.__name__}.rsl_rl_ppo_cfg:"
             "AS2WPiperXH85D435RoughRetrainMainContinuationPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Hybrid-Stairs-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.low_level.rough_env_cfg:"
+            "AS2WPiperXH85D435RoughRetrainHybridStairsEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:"
+            "AS2WPiperXH85D435RoughRetrainHybridStairsPPORunnerCfg"
         ),
     },
 )

@@ -28,6 +28,49 @@ if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv, ManagerBasedRLEnv
 
 
+_TERRAIN_COLUMN_NAMES_CACHE: dict[int, list[str] | None] = {}
+
+
+def _terrain_names_for_envs(
+    env: ManagerBasedEnv,
+    env_ids: torch.Tensor,
+    selected_names: tuple[str, ...],
+) -> list[str] | None:
+    """Return the generated terrain category name for each requested env."""
+    if not selected_names:
+        return None
+    terrain = getattr(env.scene, "terrain", None)
+    if terrain is None or terrain.cfg.terrain_type != "generator":
+        return None
+    generator = terrain.cfg.terrain_generator
+    if generator is None or not generator.curriculum:
+        return None
+
+    key = id(generator)
+    column_names = _TERRAIN_COLUMN_NAMES_CACHE.get(key)
+    if key not in _TERRAIN_COLUMN_NAMES_CACHE:
+        try:
+            names = list(generator.sub_terrains.keys())
+            proportions = torch.tensor(
+                [float(generator.sub_terrains[name].proportion) for name in names],
+                dtype=torch.float64,
+            )
+            cumulative = torch.cumsum(proportions / proportions.sum(), dim=0)
+            column_names = []
+            for column in range(generator.num_cols):
+                normalized = (column + 0.001) / generator.num_cols
+                index = int(torch.nonzero(normalized < cumulative, as_tuple=False)[0])
+                column_names.append(names[index])
+        except Exception:
+            column_names = None
+        _TERRAIN_COLUMN_NAMES_CACHE[key] = column_names
+
+    if column_names is None:
+        return None
+    terrain_types = terrain.terrain_types[env_ids].detach().cpu().tolist()
+    return [column_names[int(column)] for column in terrain_types]
+
+
 class UniformThresholdVelocityCommand(mdp.UniformVelocityCommand):
     """Command generator that generates a velocity command in SE(2) from uniform distribution with threshold.
 
@@ -147,6 +190,32 @@ class UniformThresholdVelocityCommand(mdp.UniformVelocityCommand):
         if env_ids.numel() == 0:
             return
 
+        all_env_ids = env_ids
+        terrain_names = _terrain_names_for_envs(
+            self._env,
+            env_ids,
+            tuple(getattr(self.cfg, "stair_terrain_names", ())),
+        )
+        if terrain_names is not None:
+            stair_mask = torch.tensor(
+                [name in self.cfg.stair_terrain_names for name in terrain_names],
+                dtype=torch.bool,
+                device=self.device,
+            )
+            stair_ids = env_ids[stair_mask]
+            env_ids = env_ids[~stair_mask]
+            if stair_ids.numel() > 0:
+                bounds = self.cfg.stair_lin_vel_x_range or self._full_ranges_lin_vel_x
+                self.vel_command_b[stair_ids, 0] = torch.empty(
+                    stair_ids.numel(), device=self.device
+                ).uniform_(float(bounds[0]), float(bounds[1]))
+                self.vel_command_b[stair_ids, 1:] = 0.0
+                self.is_standing_env[stair_ids] = False
+                self.is_heading_env[stair_ids] = False
+                self.command_category[stair_ids] = self.CATEGORY_LIN_X
+            if env_ids.numel() == 0:
+                return
+
         if not self.special_command_sampling_enabled:
             # Backward-compatible behavior for tasks that do not opt into special sampling.
             small_xy = torch.norm(self.vel_command_b[env_ids, :2], dim=1) <= self.cfg.min_command_lin_xy
@@ -221,7 +290,7 @@ class UniformThresholdVelocityCommand(mdp.UniformVelocityCommand):
             is_heading_env=self.is_heading_env,
             command_category=self.command_category,
             category_zero=self.CATEGORY_ZERO,
-            env_ids=env_ids,
+            env_ids=all_env_ids,
             deadband=float(getattr(self.cfg, "near_zero_cmd_deadband", 0.0)),
         )
     
@@ -253,6 +322,12 @@ class UniformThresholdVelocityCommandCfg(mdp.UniformVelocityCommandCfg):
 
     near_zero_cmd_deadband: float = 0.0
     """``||cmd_xy||`` 与 ``|cmd_z|`` 同时低于该值时，把整条命令置零（0 = 关闭）。"""
+
+    stair_terrain_names: tuple[str, ...] = ()
+    """Terrain categories that always use a simplified pure-vx command."""
+
+    stair_lin_vel_x_range: tuple[float, float] | None = None
+    """Forward-speed range used on stair terrain categories."""
 
 def cart2sphere(xyz: torch.Tensor) -> torch.Tensor:
     """
@@ -1493,6 +1568,23 @@ class BodyPoseCommand(CommandTerm):
                 [self.cfg.default_height, self.cfg.default_pitch, self.cfg.default_roll],
                 device=self.device,
             )
+        terrain_names = _terrain_names_for_envs(
+            self._env,
+            env_ids,
+            tuple(getattr(self.cfg, "stair_terrain_names", ())),
+        )
+        if terrain_names is not None:
+            stair_mask = torch.tensor(
+                [name in self.cfg.stair_terrain_names for name in terrain_names],
+                dtype=torch.bool,
+                device=self.device,
+            )
+            if stair_mask.any():
+                samples[stair_mask] = torch.tensor(
+                    [self.cfg.stair_height, self.cfg.stair_pitch, self.cfg.stair_roll],
+                    device=self.device,
+                )
+                default_pose_env[stair_mask] = True
         self.default_pose_env[env_ids] = default_pose_env
         self._command[env_ids] = samples
 
@@ -1662,3 +1754,10 @@ class BodyPoseCommandCfg(CommandTermCfg):
     # `Metrics/body_pose/height_error_bias_steady` = 把误差裁剪到 ±clip 后的均值。
     # 用途：`height_error_bias` 的均值会被塌陷瞬间（±0.3 m 级）拉偏，见 known_issues #20。
     steady_error_clip: float | None = None
+
+    stair_terrain_names: tuple[str, ...] = ()
+    """Terrain categories that force a fixed, simplified body pose."""
+
+    stair_height: float = 0.513
+    stair_pitch: float = 0.0
+    stair_roll: float = 0.0
