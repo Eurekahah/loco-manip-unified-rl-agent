@@ -588,3 +588,60 @@ logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/
 - 新 Main 的 body height/pitch 误差小于旧 Main；
 - 但 new Main 在 rough/boxes、new Hard 在 up slope/boxes 上的 mixed xy 误差更高；
 - 因此暂不替换默认部署模型，新模型作为 yaw/body-pose 和高难地形稳定性候选。
+
+### Hybrid Stairs 统一多地形训练（2026-12-16）
+
+任务：
+
+```text
+History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Hybrid-Stairs-v0
+```
+
+起点：
+
+```text
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/
+2026-12-16_remote_hard_final/model_3999.pt
+```
+
+地形组成：
+
+```text
+flat 10%
+random rough 20%
+up slope 10%
+down slope 10%
+boxes 10%
+up stairs 20%   riser 0.03-0.08 m
+down stairs 20% riser 0.03-0.07 m
+```
+
+地形感知命令：
+
+- `pyramid_stairs` / `pyramid_stairs_inv`：纯 `vx 0.2-0.6 m/s`，
+  `vy=wz=0`；
+- 楼梯上的 body height/pitch/roll 固定为默认值；
+- 其他地形保持 `zero/vx/vy/yaw/uniform = 10/10/10/10/60%` 的 5D 采样。
+
+采样探针结果：
+
+```text
+pyramid_stairs:     vx=1.000, zero/vy/yaw/uniform=0
+pyramid_stairs_inv: vx=1.000, zero/vy/yaw/uniform=0
+其他地形:          5D 特殊采样约 10/10/10/10/60
+```
+
+远程训练：
+
+```text
+host: 635
+pid: 33911
+num_envs: 4096
+iterations: 4000
+seed: 42
+initial terrain level: 6
+initial disturbance: 1.00x
+log: logs/remote/hybrid_stairs_635.log
+```
+
+首批实测约 `3.8 s/iteration`，预计 `2026-12-16 17:25` 左右完成。
