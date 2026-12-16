@@ -665,3 +665,17 @@ host: 635
 pid: 44378
 log: logs/remote/hybrid_stairs_fix_635.log
 ```
+
+修正训练与评测结论（2026-12-16）：
+
+- 最终 checkpoint：`remote_hybrid_stairs_fix_2000/model_1999.pt`；
+- 非楼梯五类地形 5D 命令均无终止；
+- 下楼梯可前进 `3.161 m`、root z 下降 `0.503 m`；
+- 上楼梯仅前进 `0.133 m`、root z 上升 `0.010 m`，未恢复爬楼能力；
+- 因此该 Hybrid Fix 不作为统一多地形+楼梯候选，不继续盲训。
+
+详细评测与诊断：
+
+```text
+docs/review/h85d435_hybrid_stairs_eval_zh.md
+```
