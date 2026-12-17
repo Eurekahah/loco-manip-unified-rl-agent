@@ -65,6 +65,12 @@ parser.add_argument(
     help="Fixed command 'vx,vy,wz' or 'vx,vy,wz,height,pitch'.",
 )
 parser.add_argument(
+    "--arm-mode",
+    choices=("keep", "static", "slow", "fast"),
+    default="keep",
+    help="Arm IK target mode: keep=task config, static=anchor, slow/fast=random targets.",
+)
+parser.add_argument(
     "--video-folder",
     default=None,
     help="Override the output folder for --video.",
@@ -110,6 +116,9 @@ from isaaclab_tasks.utils import get_checkpoint_path
 from isaaclab_tasks.utils.hydra import hydra_task_config
 from rl_utils import camera_follow
 import rl_training.tasks  # noqa: F401
+from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_piperx_headmount.profile import (
+    AS2W_PIPERX_PROFILE,
+)
 
 
 def _parse_fixed_command(spec: str) -> tuple[float, float, float, float | None, float | None]:
@@ -180,6 +189,33 @@ def _configure_recording_scene(env_cfg, args) -> None:
             body_cfg.pitch_range = (pitch, pitch)
             body_cfg.roll_range = (0.0, 0.0)
             body_cfg.rel_default_pose_envs = 0.0
+
+    if args.arm_mode == "keep":
+        return
+    ee_cfg = env_cfg.commands.ee_pose
+    if args.arm_mode == "static":
+        anchor = AS2W_PIPERX_PROFILE.ee_anchor
+        ee_cfg.ranges.p_l = (anchor.p_l, anchor.p_l)
+        ee_cfg.ranges.p_pitch = (anchor.p_pitch, anchor.p_pitch)
+        ee_cfg.ranges.p_yaw = (anchor.p_yaw, anchor.p_yaw)
+        ee_cfg.ranges.o_roll = (0.0, 0.0)
+        ee_cfg.ranges.o_pitch = (0.0, 0.0)
+        ee_cfg.ranges.o_yaw = (0.0, 0.0)
+        ee_cfg.ranges.T_traj = (1.0, 1.0)
+        ee_cfg.resampling_time_range = (1.0e9, 1.0e9)
+        return
+    ee_cfg.ranges.p_l = AS2W_PIPERX_PROFILE.ee_workspace[0]
+    ee_cfg.ranges.p_pitch = AS2W_PIPERX_PROFILE.ee_workspace[1]
+    ee_cfg.ranges.p_yaw = AS2W_PIPERX_PROFILE.ee_workspace[2]
+    ee_cfg.ranges.o_roll = (-0.3927, 0.3927)
+    ee_cfg.ranges.o_pitch = (-0.3927, 0.3927)
+    ee_cfg.ranges.o_yaw = (-3.1416, 3.1416)
+    if args.arm_mode == "slow":
+        ee_cfg.resampling_time_range = (4.0, 6.0)
+        ee_cfg.ranges.T_traj = (1.5, 3.0)
+    else:
+        ee_cfg.resampling_time_range = (1.5, 3.0)
+        ee_cfg.ranges.T_traj = (0.6, 1.5)
 
 
 @hydra_task_config(args_cli.task, args_cli.agent)
