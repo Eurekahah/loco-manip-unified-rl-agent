@@ -1,253 +1,230 @@
-# 下个 Session 开工 Prompt：H85D435 Rough 平地全姿态重训
+# 下个 Session 开工 Prompt：H85D435 楼梯奖励解绑与 Critic 特权观测
 
 > 直接把本文件整段作为下个 session 的起始 prompt。
 
-## 1. 任务目标
+继续 `AS2W-PiperX-HeadMount-H85D435` 的盲策略统一多地形训练。当前不是推倒重来，
+而是解决两个已经定位的问题：
 
-继续 `AS2W-PiperX-HeadMount-H85D435` 的 rough 重训实验。当前结论是：
-
-- 不再从 Axis / Hard Axis 继续训练；
-- 不再从楼梯 checkpoint 开始 rough；
-- 改为从平地全姿态 checkpoint 开始完整 rough 训练链；
-- 扰动课程从线性 ramp 改为按滚动摔倒率自适应；
-- 修复 pure yaw 训练不足的问题。
+1. 楼梯上仍启用 body height/pitch/roll tracking 奖励，可能压制正常俯仰和跨阶；
+2. critic 已含 `base_lin_vel`，但缺少高度、地形相对高度和轮地接触特权信息。
 
 先完整阅读：
 
 ```text
-docs/as2w_piperx_h85d435_rough_retrain_plan_zh.md
+docs/review/h85d435_critic_privileged_experiment_plan_zh.md
+docs/review/h85d435_hybrid_stairs_eval_zh.md
 docs/as2w_piperx_h85d435_rough_training_zh.md
-docs/as2w_piperx_h85d435_model_registry_zh.md
+docs/as2w_piperx_low_level_rl_handoff_zh.md
 ```
 
-## 2. 环境与仓库
+## 1. 环境和仓库
 
 ```text
-仓库：D:\nvidia-isaac-sim\loco-manip-unified-rl-agent
+本地仓库：D:\nvidia-isaac-sim\loco-manip-unified-rl-agent
 Isaac Lab：D:\nvidia-isaac-sim\IsaacLab-5.1.0
 Python：C:\Users\autolab\miniconda3\envs\env_isaac_lab\python.exe
 Shell：PowerShell
 时区：Asia/Shanghai
 ```
 
-必须使用 PowerShell，不要使用 bash/WSL。
-
-工作区当前有未提交修改，包括 teleop wrapper、Axis 任务、评测文档和训练队列。
-先运行：
+必须使用 PowerShell，不要使用 bash/WSL。开始前运行：
 
 ```powershell
 git status --short
+git log -5 --oneline
 ```
 
-不要回滚不属于本 session 的改动。
+当前分支基线提交应为 `01b283b feat(teleop): add H85D435 multi-model launcher`。
+不要回滚不属于本 session 的修改。
 
-## 3. 当前实验状态
-
-已完成的探索性 Axis 训练：
+远程 635：
 
 ```text
-logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/
-2026-12-13_21-46-26_local_h85d435_rough_axis_3000/model_2999.pt
-
-logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_rough/
-2026-12-14_04-37-02_local_h85d435_rough_hard_axis_2000/model_1999.pt
+host: root@10.60.144.11
+port: 635
+worktree: /root/autodl-tmp/loco-manip-h85d435-retrain-v2
+conda: /root/miniconda3/envs/env_isaaclab
 ```
 
-结论：
+凭据从用户已提供的 SSH 信息获取，不要写入仓库、日志或 commit。
 
-- 零命令和 pure vy 的横向漂移有改善；
-- pure yaw 跟踪没有改善，仍约 `0.40 rad/s`；
-- Main Axis mixed 5D 略退化，pure vy 出现 1 次倾角终止；
-- 不继续从 Axis / Hard Axis 续训。
+## 2. 当前已知事实
 
-当前 rough 基线：
+基线 checkpoint：
 
 ```text
-Main: 2026-12-11_20-28-38_local_h85d435_rough_main_resume3_10000/model_9999.pt
-Hard: 2026-12-12_04-45-00_local_h85d435_rough_hard_resume2_4000/model_3999.pt
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_hybrid/
+  2026-12-16_21-38-41_remote_hybrid_stairs_resetfix_noboxes_6000/model_5999.pt
 ```
 
-下一轮起点改为：
+当前结果：
+
+- 非楼梯 5D 跟踪稳定、无终止；
+- Hybrid 自身较缓楼梯：`1.312 m / +0.142 m`；
+- 标准 up-mid：`0.076 m / -0.016 m`；
+- 尚未达到统一候选门槛 `>2.5 m / >0.4 m`。
+
+当前网络：
 
 ```text
-logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435/
-2026-12-01_14-19-30_local_headmount_h85d435_attitude_20k/model_19999.pt
+policy=83, history=70 x 10, privileged=54, action=16
+critic=140 = clean policy 83 + base_lin_vel 3 + privileged 54
 ```
 
-## 4. 必须实现的改动
+不要误判：
 
-### 4.1 摔倒率自适应扰动课程
+- actor 不是单帧，已经有 TCN history encoder；
+- critic 已经有 `base_lin_vel` 和 `base_ang_vel`；
+- 真正缺的是高度扫描、地形相对高度、四轮接触和法向力；
+- current history 不含命令，但本轮不要修改 10x70 history；
+- `feet_air_time_capped` 当前缺少 `min=0.0`，这是明确的奖励实现错误。
 
-在 rough curriculum 中新增 `disturbance_levels_fall_gated`，替代线性
-`disturbance_ramp`。
+## 3. 本轮目标
 
-建议参数：
+按计划实现两个严格隔离的训练 arm：
+
+### Arm A：RewardFix
+
+1. `feet_air_time_capped` 改为 `clamp(..., min=0.0, max=max_bonus)`；
+2. 只在 `pyramid_stairs` / `pyramid_stairs_inv` 上关闭：
+   `body_height_tracking`、`body_pitch_tracking`、`body_roll_tracking`；
+3. 其他地形和其他奖励不变；
+4. actor、history、privileged、critic 和部署布局全部不变。
+
+### Arm B：RewardFix + CriticPriv
+
+在 Arm A 基础上只给 critic 增加：
+
+1. `terrain_relative_height` 1 维；
+2. 四轮接触标志 4 维；
+3. 四轮法向力 4 维；
+4. 本地 yaw 对齐高度扫描：
+   - 首选 1.6 m x 1.0 m @ 0.10 m，17 x 11 = 187 维；
+   - 若使训练步时比 Arm A 增加超过 25%，改用 1.2 m x 0.8 m @ 0.10 m，
+     13 x 9 = 117 维。
+
+必须使用独立 `critic_extra` 观测组：
+
+```python
+obs_groups["critic"] = ["critic", "privileged", "critic_extra"]
+```
+
+禁止：
+
+- `height_scan` 进入 policy、history、privileged；
+- 重复添加 `base_lin_vel`；
+- 修改 privileged 教师目标或 teacher reconstruction；
+- 修改 actor、history encoder、楼梯 vx、地形比例、boxes 状态；
+- 同时修改 10 帧窗口或把命令加入 history。
+
+## 4. Warm-start 要求
+
+Arm A 网络 shape 不变，可从基线 checkpoint 加载并开新 run。
+
+Arm B 只扩充 critic 第一层。必须显式迁移：
+
+1. 加载 actor、history encoder、privileged encoder、teacher decoder；
+2. 新建 `[512, 140 + N]` 的 critic 第一层；
+3. 原 `[512, 140]` 权重复制到前 140 列；
+4. 新增 N 列初始化为 0；
+5. 其余 critic 层原样加载；
+6. optimizer 用新 run 的 fresh optimizer，不恢复旧 optimizer state。
+
+在首次参数更新前，新 critic 对旧 140 维输入的输出应和原 critic 完全一致。
+新增列没有梯度更新前，actor 输出必须与旧 checkpoint 逐元素一致。
+
+## 5. 需要新增或修改的任务
+
+建议注册两个新任务和一个 play 任务，避免污染现有 Hybrid 基线：
 
 ```text
-initial_scale = 0.20
-min_scale = 0.10
-max_scale = 1.00
-window_episodes = 200
-window_steps = 4000
-target_fall_rate_low = 0.01
-target_fall_rate_high = 0.03
-increase_step = 0.02
-decrease_factor = 0.85
-cooldown_steps = 1000-2000
+History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Hybrid-Stairs-RewardFix-v0
+History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Hybrid-Stairs-RewardFix-CriticPriv-v0
+History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Hybrid-Stairs-RewardFix-CriticPriv-play-v0
 ```
 
-规则：
+先检查现有命名和 `__init__.py`，不要复制整套配置；通过继承现有
+`AS2WPiperXH85D435RoughRetrainHybridStairsEnvCfg` 和 runner 实现最小差异。
+
+任务名可微调，但必须在实现后记录到文档和训练命令中。
+
+## 6. 必须做的验证
+
+按以下顺序，不要跳过：
+
+1. `py_compile` 和相关 pytest；
+2. 新增 layout probe：打印 `policy/history/privileged/critic/critic_extra/action` 维度；
+3. 断言 Arm A/B：
+   - policy 83；
+   - history 10 x 70；
+   - privileged 54；
+   - action 16；
+4. Arm B critic 维度 = 原 140 + 新增 N；
+5. actor 输出一致性测试：同 policy/history 下新模型与旧模型逐元素一致；
+6. critic zero-expand 迁移测试；
+7. 地形 mask 单元测试：楼梯返回 0 mask，其他地形保持原 reward；
+8. `feet_air_time_capped` 单元测试：不足 threshold 时不得产生负值；
+9. 命令采样探针：楼梯仍 100% 纯 vx，其他地形仍是 5D 分层采样；
+10. 16 env、2 iteration smoke；
+11. 64 env 短测 iteration time，确认 height scan 开销；
+12. 确认 actor-only 部署导出布局不变。
+
+## 7. 正式训练
+
+Arm A 和 Arm B 串行运行，不要并发抢 GPU。两臂使用相同：
 
 ```text
-fall_rate > high:
-    scale 快速下降
-
-fall_rate < low 且 mean_distance 足够:
-    scale 缓慢增加
-
-low <= fall_rate <= high:
-    保持不变
+num_envs: 4096
+seed: 42
+iterations: 2000
+learning_rate: 8.0e-5
+start checkpoint: Hybrid Reset-Fix model_5999.pt
+new runs with reset iteration
 ```
 
-必须带滞回和冷却，scale 不得低于 0.10。日志记录 scale、fall rate、mean distance
-和调整原因。
+每个 arm 预计约 `2.0-2.3 h`。启动前先把本地修改通过明确文件列表同步到远程
+worktree；不要整仓库覆盖，不要覆盖远程 logs。
 
-### 4.2 新 rough retrain 任务
+启动后在预计完成时间后设置一次性 heartbeat，同时每 30-60 分钟读取：
 
-新增任务，不修改现有 rough 基线：
+- iteration、iteration time、显存；
+- 各 terrain level 和 rolling fall rate；
+- 楼梯 progress-fail、velocity stall、termination；
+- `Loss/value`（若能低成本记录 explained variance，则同时记录）。
 
-```text
-History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-Easy-v0
-History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-v0
-History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-Hard-v0
-```
+出现 NaN、actor 布局变化、显存异常或 iteration time 超过 Arm A 30%，立即停止并诊断。
 
-课程建议：
+## 8. 评测和判定
 
-- Easy：完整 5D 语义，不使用纯轴特殊采样，standing 10%；
-- Main：`zero 10% / vx 10% / vy 10% / yaw 10% / uniform 60%`；
-- Hard：保持 Main 采样，先观察 yaw，再决定是否增加 pure yaw 比例。
+沿用现有口径：16 env、600 steps、warmup 100、seed 42、`vx=0.3 m/s`、无 push。
 
-### 4.3 Yaw 奖励修正
+每个 arm 至少评测 checkpoint `500 / 1000 / 1500 / 2000`：
 
-当前：
+1. Hybrid 自身楼梯 up；
+2. 标准 up-mid；
+3. 标准 down-mid；
+4. 最佳 checkpoint 再测 flat、random rough、up slope、down slope 的 8 档 5D。
 
-```text
-track_lin_vel_xy_exp = 2.0
-track_ang_vel_z_exp = 0.15
-```
+最终规则：
 
-第一轮把 `track_ang_vel_z_exp` 改为 `0.5`。不要同时大幅修改采样比例、学习率和奖励。
-如果 0.5 仍不足，再做 1.0 的独立 A/B。
-
-### 4.4 禁止课程重置的中途续训
-
-当前 checkpoint 不保存 terrain level、command stage、disturbance scale、history buffer
-或 env common step counter。
-
-因此：
-
-- 每个阶段新建 run；
-- 阶段间从上一阶段最终 checkpoint 热启动；
-- 同一阶段内不要中途 resume 后继续用连续 iteration 解释课程；
-- 若必须 resume，先实现 curriculum state 保存/恢复，否则不要启动长训练。
-
-## 5. 代码位置
-
-优先检查并修改：
-
-```text
-source/rl_training/rl_training/tasks/manager_based/locomotion/velocity/config/
-  wheeled/as2w_piperx_headmount_h85d435/low_level/rough_env_cfg.py
-
-source/rl_training/rl_training/tasks/manager_based/locomotion/velocity/config/
-  wheeled/as2w_piperx_headmount_h85d435/low_level/stair_env_cfg.py
-
-source/rl_training/rl_training/tasks/manager_based/locomotion/velocity/config/
-  wheeled/as2w_piperx_headmount_h85d435/low_level/stair_curriculum.py
-
-source/rl_training/rl_training/tasks/manager_based/locomotion/velocity/config/
-  wheeled/as2w_piperx_headmount_h85d435/agents/rsl_rl_ppo_cfg.py
-
-source/rl_training/rl_training/tasks/manager_based/locomotion/velocity/config/
-  wheeled/as2w_piperx_headmount_h85d435/__init__.py
-
-scripts/tools/run_local_training_queue.py
-```
-
-## 6. 验证顺序
-
-1. 静态编译；
-2. `probe_task_cfg.py` 解析三个新任务；
-3. 命令采样探针检查 Main 的 `10/10/10/10/60` 分布；
-4. 扰动课程单元测试：高摔倒率下降、低摔倒率上升、滞回区间保持、scale clamp；
-5. 16 env、2 iteration 的 Easy/Main/Hard smoke；
-6. 确认 checkpoint 加载来源和 curriculum 日志；
-7. 全部通过后再启动正式训练。
-
-smoke 示例：
-
-```powershell
-conda run --no-capture-output -n env_isaac_lab python scripts\reinforcement_learning\rsl_rl\train.py `
-  --task History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Retrain-v0 `
-  --num_envs 16 --max_iterations 2 --seed 42 --headless `
-  --resume --reset_iteration `
-  --checkpoint "logs\rsl_rl\history_anchor_as2w_piperx_headmount_h85d435\2026-12-01_14-19-30_local_headmount_h85d435_attitude_20k\model_19999.pt" `
-  --run_name smoke_h85d435_rough_retrain
-```
-
-## 7. 正式训练建议
-
-阶段与预计时间：
-
-```text
-Easy 2000  = 4.6 h
-Main 10000 = 22.8 h
-Hard 4000  = 9.1 h
-合计       ≈ 36.5 h
-```
-
-加启动和保存，预计 `37-40 h`。
-
-正式启动前先向用户确认训练窗口。启动后设置一个预计完成时间之后 20-30 分钟的
-一次性 heartbeat 检查训练状态和效果。
-
-## 8. 评测要求
-
-基线：
-
-```text
-Flat Attitude model_19999
-Current Rough Main model_9999
-Current Rough Hard model_3999
-```
-
-候选：
-
-```text
-Rough Retrain Main
-Rough Retrain Hard
-```
-
-固定命令：
-
-```text
-zero
-pure +vx / -vx
-pure +vy / -vy
-pure +wz / -wz
-mixed 5D
-```
-
-记录 `error_vel_xy`、`error_vel_yaw`、摔倒/终止、四轮接触、最小 Fz、penetration、
-height/pitch 和 EE 误差。必须分 flat、rough、slope、boxes 统计。
+- Arm A 标准 up-mid `>2.5 m`、z gain `>0.4 m`、无终止，且非楼梯 5D 无明显退化：
+  说明楼梯 body tracking 奖励是主因。
+- Arm B 比 Arm A value 更好或更早达标、终止更低、开销可接受：
+  保留 critic 特权观测，但仍不能把高度图放入 actor。
+- Arm B 无收益或开销超过 25%：
+  不引入 height scan。
+- 两臂都不达标：
+  不继续长训；保存失败视频和日志，下一轮只选一个变量：
+  匹配楼梯 riser 高度、`feet_air_time` 地形门控、或独立评估带命令的 history。
 
 ## 9. 交付物
 
-- 自适应扰动 curriculum 和单元测试；
-- 三个 retrain 任务及 runner；
-- 训练队列条目；
-- 命令采样和扰动 curriculum 探针；
-- 训练结果与评测文档；
-- 更新 `docs/as2w_piperx_h85d435_rough_retrain_plan_zh.md`；
-- 给出是否替换现有 Main/Hard 部署模型的明确结论。
+- RewardFix 与 CriticPriv 两个新任务及 runner；
+- critic `critic_extra` 观测、height scanner 和 zero-expand 迁移逻辑；
+- 相关单元测试、layout probe、采样探针；
+- Arm A/B 训练日志与对照表；
+- 楼梯和非楼梯固定命令评测；
+- 若达标，录制标准 up-mid 成功视频；若失败，录制标准 up-mid 诊断视频；
+- 更新 `docs/review/h85d435_critic_privileged_experiment_plan_zh.md`、
+  `docs/as2w_piperx_h85d435_model_registry_zh.md` 和相关评测文档；
+- 给出是否保留 critic 特权观测、是否替换默认部署候选的明确结论。
