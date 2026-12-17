@@ -306,7 +306,8 @@ AS2W-PiperX 复用与 M20 完全相同的 13 维高层遥操接口（`[vx, vy, w
 |---|---|
 | 普通版任务 ID | `AS2W-PiperX-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
 | HeadMount 任务 ID | `AS2W-PiperX-HeadMount-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
-| H85D435 任务 ID | `AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
+| H85D435 平地兼容任务 | `AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
+| H85D435 四模型任务 | `...-Attitude-Teleop-History-v0`、`...-Stairs-Teleop-History-v0`、`...-Rough-Teleop-History-v0`、`...-Rough-Hard-Teleop-History-v0` |
 | HeadMount env cfg | `source/rl_training/rl_training/tasks/manager_based/locomotion/highlevel/config/as2w_piperx_headmount_teleop/env_cfg.py` |
 | H85D435 env cfg | `source/rl_training/rl_training/tasks/manager_based/locomotion/highlevel/config/as2w_piperx_headmount_h85d435_teleop/env_cfg.py` |
 | HeadMount 默认低层策略 | `logs/rsl_rl/history_anchor_as2w_piperx_headmount/2026-11-29_22-21-37_headmount_rigid_20k_1460/exported_deploy/policy.pt` |
@@ -357,6 +358,26 @@ conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\tele
   --task AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0 `
   --num_envs 1 --camera-view free --fisheye-rig four
 ```
+
+四类 H85D435 模型推荐使用统一启动器，启动器会自动选择任务、地形、命令限幅和默认
+`exported_deploy/policy.pt`：
+
+```powershell
+python scripts\teleoperation\teleop_as2w_h85d435.py `
+  --model attitude --interface vr --num_envs 1
+
+python scripts\teleoperation\teleop_as2w_h85d435.py `
+  --model stairs --interface vr --num_envs 1
+
+python scripts\teleoperation\teleop_as2w_h85d435.py `
+  --model rough --interface vr --num_envs 1
+
+python scripts\teleoperation\teleop_as2w_h85d435.py `
+  --model rough-hard --interface vr --num_envs 1
+```
+
+`--interface keyboard` 切换到键盘入口；`--list-models` 查看默认策略路径；
+`--policy <exported_deploy/policy.pt>` 临时覆盖模型。
 
 AS2W 全景默认安装在 `base_link` 车尾上方 `(-0.24, 0.0, 0.28) m`，可用
 `--fisheye-mount-pos X Y Z` 覆盖。前后双目使用：
