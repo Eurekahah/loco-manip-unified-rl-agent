@@ -114,3 +114,58 @@ log: logs/remote/hybrid_stairs_resetfix_noboxes_635.log
 ```
 
 启动后初期 mean terrain level 约 `1.93`，速度约 `3.5-3.7 s/iteration`。
+
+### Reset-Fix 最终结果（2026-12-17）
+
+最终 checkpoint：
+
+```text
+logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_hybrid/
+2026-12-16_21-38-41_remote_hybrid_stairs_resetfix_noboxes_6000/model_5999.pt
+```
+
+最终训练日志：
+
+- mean reward 约 `52.0`；
+- mean terrain level `5.80`；
+- flat `5.91`、rough `5.83`、up slope `5.75`、down slope `6.20`、
+  up stairs `5.15`、down stairs `6.16`；
+- up stairs rolling fall rate `1.34%`，其余地形 `0-0.39%`。
+
+采样探针：boxes 已移除，六类地形存在；上下楼梯 100% 纯 `vx`，其余四类保持 5D。
+
+非楼梯 5D mixed 结果（16 env、250 steps、seed 42、无 push、静态机械臂）：
+
+| 地形 | `error_vel_xy` | `error_vel_yaw` | 最大 height / pitch 误差 | 终止 |
+|---|---:|---:|---:|---:|
+| Flat | `0.0537` | `0.0862` | `0.0221 m / 0.0111 rad` | `0` |
+| Random rough | `0.0863` | `0.1202` | `0.0191 m / 0.0151 rad` | `0` |
+| Up slope | `0.0745` | `0.0891` | `0.0178 m / 0.0191 rad` | `0` |
+| Down slope | `0.0808` | `0.1085` | `0.0209 m / 0.0400 rad` | `0` |
+
+楼梯前进能力（16 env、600 steps、warmup 100、seed 42、无 push）：
+
+| 场景 | 前进距离 | Root Z gain | 前/后轮接触率 | Min Fz | Penetration | 终止 |
+|---|---:|---:|---:|---:|---:|---:|
+| 标准 up-mid（riser 0.04-0.12） | `0.076 m` | `-0.016 m` | `0.995 / 0.909` | `≈0 N` | `0` | `0` |
+| Hybrid 自身楼梯几何 up | `1.312 m` | `+0.142 m` | `0.894 / 0.891` | `0 N` | `0` | `0` |
+| 标准 down-mid（riser 0.04-0.10） | `1.761 m` | `-0.341 m` | `0.795 / 0.938` | `≈0 N` | `0` | `0` |
+
+诊断：
+
+- reset 与课程修正有效：在自身较缓的楼梯几何上，上楼梯从失败版的
+  `0.133 m` 前进、`+0.010 m` 爬升，提升到 `1.312 m / +0.142 m`，开始真实跨阶；
+- 但仍未达到统一候选门槛（`>2.5 m / >0.4 m`），且换到标准更陡的 up-mid 后仍会卡在
+  台阶前；
+- 标准 down-mid 可下降 `0.341 m`，但比专用楼梯模型的 `-0.497 m` 弱；
+- 非楼梯 5D 跟踪稳定、无终止，且比 Old Hard 的 yaw 跟踪更好。
+
+失败诊断视频：
+
+```text
+logs/eval/hybrid_stairs/resetfix_diagnostic_up_stairs_vx03.mp4
+```
+
+结论：Reset-Fix 已证明 reset/课程方向正确，但当前 checkpoint 仍不能作为统一
+多地形+楼梯候选。下一步优先处理楼梯上的额外 body tracking 奖励约束（标准楼梯
+需要允许俯仰），再考虑匹配楼梯 riser 高度或提高探索噪声；不建议直接继续长训。

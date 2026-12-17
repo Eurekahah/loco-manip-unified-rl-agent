@@ -698,3 +698,19 @@ iterations: 6000
 run_name: remote_hybrid_stairs_resetfix_noboxes_6000
 log: logs/remote/hybrid_stairs_resetfix_noboxes_635.log
 ```
+
+Reset-Fix 最终结果（2026-12-17）：
+
+- 最终模型：`2026-12-16_21-38-41_remote_hybrid_stairs_resetfix_noboxes_6000/model_5999.pt`；
+- 非楼梯四类地形 5D 跟踪无终止，yaw 跟踪优于 Old Hard；
+- 标准 up-mid 仅前进 `0.076 m`、z `-0.016 m`；
+- Hybrid 自身较缓楼梯几何上，上楼梯前进 `1.312 m`、z `+0.142 m`，无终止；
+- 相比失败版 `0.133 m / +0.010 m` 有实质进步，但仍未达到统一候选门槛
+  `>2.5 m / >0.4 m`；
+- 不作为统一多地形+楼梯候选，下一步优先去掉/屏蔽楼梯上的 body tracking 奖励约束。
+
+完整结果与诊断：
+
+```text
+docs/review/h85d435_hybrid_stairs_eval_zh.md
+```
