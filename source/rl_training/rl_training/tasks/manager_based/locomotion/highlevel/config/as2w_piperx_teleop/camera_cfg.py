@@ -19,6 +19,13 @@ AS2W_PIPERX_TASK_IDS = (
     "Isaac-AS2W-PiperX-Teleop-History-v0",
     "AS2W-PiperX-HeadMount-Teleop-History-v0",
     "Isaac-AS2W-PiperX-HeadMount-Teleop-History-v0",
+    "AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0",
+    "Isaac-AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0",
+)
+
+AS2W_PIPERX_TASK_PREFIXES = (
+    "AS2W-PiperX-",
+    "Isaac-AS2W-PiperX-",
 )
 
 # First-pass tail/top mount.  It mirrors the M20 placement intent: just behind
@@ -44,8 +51,8 @@ CAMERA_CLIP_RANGE = (0.001, 1.0e9)
 
 
 def is_as2w_piperx_task(task: str) -> bool:
-    """Return whether ``task`` is one of the registered AS2W teleop tasks."""
-    return task in AS2W_PIPERX_TASK_IDS
+    """Return whether ``task`` belongs to the AS2W-PiperX teleop task family."""
+    return task in AS2W_PIPERX_TASK_IDS or task.startswith(AS2W_PIPERX_TASK_PREFIXES)
 
 
 def make_as2w_piperx_wrist_camera(

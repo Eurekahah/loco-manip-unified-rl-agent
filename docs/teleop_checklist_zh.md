@@ -306,12 +306,16 @@ AS2W-PiperX 复用与 M20 完全相同的 13 维高层遥操接口（`[vx, vy, w
 |---|---|
 | 普通版任务 ID | `AS2W-PiperX-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
 | HeadMount 任务 ID | `AS2W-PiperX-HeadMount-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
+| H85D435 任务 ID | `AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
 | HeadMount env cfg | `source/rl_training/rl_training/tasks/manager_based/locomotion/highlevel/config/as2w_piperx_headmount_teleop/env_cfg.py` |
+| H85D435 env cfg | `source/rl_training/rl_training/tasks/manager_based/locomotion/highlevel/config/as2w_piperx_headmount_h85d435_teleop/env_cfg.py` |
 | HeadMount 默认低层策略 | `logs/rsl_rl/history_anchor_as2w_piperx_headmount/2026-11-29_22-21-37_headmount_rigid_20k_1460/exported_deploy/policy.pt` |
+| H85D435 默认低层策略 | `logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435/2026-12-01_14-19-30_local_headmount_h85d435_attitude_20k/exported_deploy/policy.pt` |
 | 策略来源 | 该目录 `policy_layout.json` 的 `source_checkpoint = model_19999.pt` |
 | 策略规格 | policy_obs 83 + history 10x70（700）→ action 16（leg 12 + wheel 4 + IK 0） |
 | 普通版覆盖策略 | `RL_TRAINING_LOW_LEVEL_POLICY_AS2W_TELEOP_HISTORY=<abs/path/policy.pt>` |
 | HeadMount 覆盖策略 | `RL_TRAINING_LOW_LEVEL_POLICY_AS2W_HEADMOUNT_TELEOP_HISTORY=<abs/path/policy.pt>` |
+| H85D435 覆盖策略 | `RL_TRAINING_LOW_LEVEL_POLICY_AS2W_H85D435_TELEOP_HISTORY=<abs/path/policy.pt>` |
 
 > 注意：遥操必须使用 `exported_deploy/policy.pt`（含 history encoder 的部署态导出），
 > 不能直接指向训练用的 `model_19999.pt`。当前 `policy.pt` 就是从该 `model_19999.pt`
@@ -341,6 +345,67 @@ AS2W 全景默认安装在 `base_link` 车尾上方 `(-0.24, 0.0, 0.28) m`，可
 conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\teleop_m20_piper_keyboard.py `
   --task AS2W-PiperX-HeadMount-Teleop-History-v0 `
   --fisheye-rig two
+```
+
+### H85D435 专用遥操
+
+H85D435 任务使用完整 `AS2W_PiperX_HeadMount_H85D435` 资产、H85D435 命令几何，
+以及当前最优的平地速度/height/pitch attitude 策略。该策略的训练命令范围为
+`vx/vy/wz=[-1,1]`、`height=[0.33,0.45] m`、`pitch=[-0.35,0.35] rad`、`roll=0`。
+
+在 `isaaclab230-gui` 容器内使用 WebRTC 私有网络输出（`livestream=2`）时，直接运行：
+
+```bash
+docker exec -it isaaclab230-gui /isaac-sim/python.sh \
+  scripts/teleoperation/teleop_m20_piper_keyboard.py \
+  --task AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0 \
+  --livestream 2
+```
+
+`--livestream 2` 会让 Isaac Lab 自动把主机进程设为无窗口模式，同时保留通过 WebRTC
+传出的 UI，因此不要额外传 `--headless`；否则底部全景、腕部和前视预览窗口会被关闭。
+容器使用 host 网络，WebRTC 服务监听 `0.0.0.0:49100`，客户端连接宿主机地址
+`192.168.31.148:49100`。若只需要画面、不需要底部预览以降低负载，可加
+`--fisheye-rig none --no-show-panorama --no-show-wrist-camera --no-show-front-camera`。
+
+已将同一套 H85D435 遥操机器人/动作/策略接入仓库的主题场景，任务 ID 为：
+
+```text
+AS2W-PiperX-HeadMount-H85D435-LowShelf-Teleop-History-v0
+AS2W-PiperX-HeadMount-H85D435-TwoCylinder-Teleop-History-v0
+AS2W-PiperX-HeadMount-H85D435-RearPick-Teleop-History-v0
+AS2W-PiperX-HeadMount-H85D435-BlindIntercept-Teleop-History-v0
+AS2W-PiperX-HeadMount-H85D435-PeekOver-Teleop-History-v0
+AS2W-PiperX-HeadMount-H85D435-DrawerLadder-Teleop-History-v0
+AS2W-PiperX-HeadMount-H85D435-DoorBrace-Teleop-History-v0
+AS2W-PiperX-HeadMount-H85D435-HighLowServe-Teleop-History-v0
+AS2W-PiperX-HeadMount-H85D435-HomeMission-Teleop-History-v0
+AS2W-PiperX-HeadMount-H85D435-FrontDeskPickup-Teleop-History-v0
+AS2W-PiperX-HeadMount-H85D435-WardDelivery-Teleop-History-v0
+AS2W-PiperX-HeadMount-H85D435-KitchenDrawerServe-Teleop-History-v0
+AS2W-PiperX-HeadMount-H85D435-SupplyRestock-Teleop-History-v0
+```
+
+例如在低层架场景遥操：
+
+```bash
+docker exec -it isaaclab230-gui /isaac-sim/python.sh \
+  scripts/teleoperation/teleop_m20_piper_keyboard.py \
+  --task AS2W-PiperX-HeadMount-H85D435-LowShelf-Teleop-History-v0 \
+  --livestream 2
+```
+
+这些主题任务保留原场景、物体布局、事件和成功/失败 termination，只把机器人替换为
+H85D435、低层动作替换为 H85D435 `TeleopLLAction`，并改用与训练一致的平地物理材料。
+需要换策略时设置：
+
+```bash
+docker exec -it \
+  -e RL_TRAINING_LOW_LEVEL_POLICY_AS2W_H85D435_TELEOP_HISTORY=/abs/path/policy.pt \
+  isaaclab230-gui /isaac-sim/python.sh \
+  scripts/teleoperation/teleop_m20_piper_keyboard.py \
+  --task AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0 \
+  --livestream 2
 ```
 
 键位（与 M20 相同）：
@@ -382,6 +447,9 @@ conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\tele
   完整跑通并正常退出。
 - HeadMount：部署态 history 策略导出、13 维动作、四目鱼眼创建、GUI 腕部/全景快照和
   `--headless --max-steps 2` 均已跑通。
+- H85D435：专用 teleop env、H85D435 部署态 attitude 策略、13 维动作、
+  `--livestream 2` 和全部 13 个主题场景的配置解析均已跑通；
+  Base、LowShelf、RearPick、FrontDeskPickup 已完成环境启动与步进冒烟。
 
 ### 零指令抖动（2026-11-27 修复）
 
