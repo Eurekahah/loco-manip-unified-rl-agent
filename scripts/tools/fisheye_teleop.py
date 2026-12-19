@@ -536,10 +536,16 @@ class TeleopFisheyeDisplay:
         app_width: int = 1280,
         app_height: int = 720,
         record_panorama: bool = False,
+        stream_images: bool = False,
+        overview_scene_key: str | None = None,
         profiler=None,
         ui_snapshot_dir: str | None = None,
     ) -> None:
         self.spec = spec
+        self.stream_images = stream_images
+        self.overview_scene_key = overview_scene_key
+        self._last_overview_frame = -1
+        self._last_overview_rgb: np.ndarray | None = None
         self.panorama = None
         self.panorama_window = None
         self.wrist_window = None
@@ -566,7 +572,7 @@ class TeleopFisheyeDisplay:
         self.ui_snapshot_dir = ui_snapshot_dir
         self._panorama_cache: tuple[tuple[int, ...], np.ndarray] | None = None
 
-        if (show_panorama or record_panorama) and spec.enabled:
+        if (show_panorama or record_panorama or stream_images) and spec.enabled:
             self.panorama = FisheyePanorama(
                 spec,
                 equirect_width=panorama_width,
@@ -668,7 +674,15 @@ class TeleopFisheyeDisplay:
 
     def update(self, env) -> None:
         now = time.perf_counter()
-        if self.wrist_window is not None:
+        if self.overview_scene_key is not None:
+            frame = _sensor_frame(env, self.overview_scene_key)
+            if frame != self._last_overview_frame:
+                rgb = env.scene.sensors[self.overview_scene_key].data.output["rgb"][0]
+                if isinstance(rgb, torch.Tensor):
+                    rgb = rgb.detach().cpu().numpy()
+                self._last_overview_rgb = _as_rgb(rgb).copy()
+                self._last_overview_frame = frame
+        if self.wrist_window is not None or self.stream_images:
             frame = _sensor_frame(env, self.wrist_scene_key)
             due = now - self._last_wrist_update >= 1.0 / self.wrist_display_hz
             if due and frame != self._last_wrist_frame:
@@ -680,7 +694,7 @@ class TeleopFisheyeDisplay:
                 self._last_wrist_update = now
                 self._last_wrist_frame = frame
 
-        if self.front_window is not None:
+        if self.front_window is not None or self.stream_images:
             if self.front_scene_key not in getattr(env.scene, "sensors", {}):
                 if not self._front_missing_warned:
                     print(
@@ -689,8 +703,9 @@ class TeleopFisheyeDisplay:
                         flush=True,
                     )
                     self._front_missing_warned = True
-                self.front_window.close()
-                self.front_window = None
+                if self.front_window is not None:
+                    self.front_window.close()
+                    self.front_window = None
             else:
                 frame = _sensor_frame(env, self.front_scene_key)
                 due = now - self._last_front_update >= 1.0 / self.front_display_hz
@@ -703,7 +718,7 @@ class TeleopFisheyeDisplay:
                     self._last_front_update = now
                     self._last_front_frame = frame
 
-        if self.panorama_window is not None and self.panorama is not None:
+        if (self.panorama_window is not None or self.stream_images) and self.panorama is not None:
             frames = tuple(_sensor_frame(env, key) for key in self.spec.scene_keys)
             due = now - self._last_panorama_update >= 1.0 / self.panorama_display_hz
             if due and frames != self._last_panorama_frame:
@@ -721,7 +736,8 @@ class TeleopFisheyeDisplay:
         if isinstance(rgb, torch.Tensor):
             rgb = rgb.detach().cpu().numpy()
         rgb = _as_rgb(rgb)
-        self.wrist_window.update(rgb)
+        if self.wrist_window is not None:
+            self.wrist_window.update(rgb)
         self._last_wrist_rgb = rgb.copy()
         self._wrist_updates += 1
 
@@ -731,7 +747,8 @@ class TeleopFisheyeDisplay:
         if isinstance(rgb, torch.Tensor):
             rgb = rgb.detach().cpu().numpy()
         rgb = _as_rgb(rgb)
-        self.front_window.update(rgb)
+        if self.front_window is not None:
+            self.front_window.update(rgb)
         self._last_front_rgb = rgb.copy()
         self._front_updates += 1
 
@@ -759,9 +776,29 @@ class TeleopFisheyeDisplay:
                     panorama = self.panorama.stitch(images_cpu)
             else:
                 panorama = self.panorama.stitch(images_cpu)
-        self.panorama_window.update(panorama)
+        if self.panorama_window is not None:
+            self.panorama_window.update(panorama)
         self._last_panorama_rgb = np.ascontiguousarray(panorama).copy()
         self._panorama_updates += 1
+
+    def stream_snapshot(self):
+        """Return shared preview frames and their source frame identifiers."""
+        rgb = (self._last_panorama_rgb, self._last_front_rgb, self._last_wrist_rgb)
+        frames = (self._last_panorama_frame, self._last_front_frame, self._last_wrist_frame)
+        if self.overview_scene_key is not None:
+            rgb += (self._last_overview_rgb,)
+            frames += (self._last_overview_frame,)
+        if any(frame is None for frame in rgb):
+            return None
+        return frames, rgb
+
+    def invalidate_stream_frames(self) -> None:
+        """Discard all cached images after an environment reset."""
+        self._last_panorama_frame = self._last_front_frame = self._last_wrist_frame = -1
+        self._last_panorama_rgb = self._last_front_rgb = self._last_wrist_rgb = None
+        self._panorama_cache = None
+        self._last_overview_frame = -1
+        self._last_overview_rgb = None
 
     def capture_panorama(self, env) -> np.ndarray:
         """Return the current stitched panorama for optional HDF5 recording."""

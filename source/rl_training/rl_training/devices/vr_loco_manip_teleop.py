@@ -33,6 +33,9 @@ from __future__ import annotations
 
 import asyncio
 import http.server
+import json
+import urllib.request
+import urllib.error
 import os
 import socket
 import ssl
@@ -220,6 +223,7 @@ class VRLocoManipTeleop(DeviceBase):
             print_only=False,
         )
 
+        self._vr_server.media_enabled = cfg.vr_display
         self._loop   = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_vr_services, daemon=True)
         self._thread.start()
@@ -652,7 +656,16 @@ class VRLocoManipTeleop(DeviceBase):
         # try:
         handler          = _SimpleFileHandler
         handler.web_root = os.path.join(XLEVR_PATH, "web-ui")
-        httpd = http.server.HTTPServer(
+        handler.display_config = {
+            "enabled": self._cfg.vr_display,
+            "focus": self._cfg.vr_wrist_focus == "hold" and self._cfg.arm_clutch_enabled,
+            "mirror": self._cfg.vr_panorama_mirror,
+            "controlPort": self._xlevr_cfg.websocket_port,
+            "transport": self._cfg.vr_transport,
+            "layout": self._cfg.vr_layout,
+            "overview": self._cfg.vr_overview,
+        }
+        httpd = http.server.ThreadingHTTPServer(
             (self._xlevr_cfg.host_ip, self._xlevr_cfg.https_port), handler
         )
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -726,6 +739,51 @@ def _list_local_ipv4() -> list[tuple[str, bool]]:
 
 class _SimpleFileHandler(http.server.SimpleHTTPRequestHandler):
     web_root: str = ""
+    display_config = {}
+
+    def _json_response(self, data, status=200):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _media_proxy(self, endpoint, data=None):
+        if not self.display_config.get("enabled"):
+            self.send_error(404)
+            return
+        try:
+            request = urllib.request.Request(
+                "http://127.0.0.1:8444/" + endpoint, data=data,
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(request, timeout=15) as response:
+                self._json_response(response.read(), response.status)
+        except (OSError, urllib.error.URLError) as error:
+            self._json_response(json.dumps({"error": str(error)}).encode(), 503)
+
+    def do_GET(self):
+        if self.path == "/vr-display-config":
+            self._json_response(json.dumps(self.display_config).encode())
+        elif self.path == "/vr-media/config":
+            self._media_proxy("config")
+        else:
+            super().do_GET()
+
+    def do_POST(self):
+        if self.path != "/vr-media/offer":
+            self.send_error(404)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            size = 0
+        if not 0 < size <= 128 * 1024:
+            self.send_error(400)
+            return
+        self._media_proxy("offer", self.rfile.read(size))
+
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=self.web_root, **kwargs)
@@ -745,6 +803,13 @@ class VRLocoManipTeleopCfg(DeviceCfg):
     All sensitivity values are simple linear scales applied to the raw
     delta before it is written into the command vector.
     """
+
+    vr_transport: str = "auto"
+    vr_display: bool = False
+    vr_wrist_focus: str = "off"
+    vr_panorama_mirror: bool = False
+    vr_layout: dict | None = None
+    vr_overview: bool = False
 
     # -- chassis --
     v_x_sensitivity:     float = 5.0
@@ -807,16 +872,20 @@ class VRLocoManipTeleopCfg(DeviceCfg):
     """Arm rotation delta scale applied to the rotation-vector magnitude."""
 
     arm_rot_axis_map: tuple = (
-        (1, +1.0),  # command[6] = EE roll  <- 手柄局部 pitch（初始猜测，实验后改）
-        (0, -1.0),  # command[7] = EE pitch <- 手柄局部 roll（初始猜测，实验后改）
-        (2, +1.0),  # command[8] = EE yaw   <- 手柄局部 yaw
+        (0, -1.0),  # EE 局部 X（pitch）
+        (2, -1.0),  # EE 局部 Y（yaw）
+        (1, +1.0),  # EE 局部 Z（roll）
     )
     """手柄局部旋转向量 -> EE roll/pitch/yaw 通道映射，每项 (rotvec下标, 符号)。
 
-    下标含义：0=绕手柄局部 x 轴，1=绕 y 轴，2=绕 z 轴。
-    单轴实验方法：按 B 标定后，每次只做一种纯旋转（俯仰/偏航/滚转），
-    看 rotvec_local 哪个分量被激活、末端实际绕哪根轴转，再把 (下标, 符号)
-    填到对应 command 通道。初始值是按位置通道的 (x,y,z)->(y,-x,z) 映射猜的。
+    下标对应经过 ``_R_ALIGN`` 转换后的手柄局部旋转向量
+    （0=x、1=y、2=z）。该映射恢复自 3089c47。
+    ``TeleopLLAction`` 还会执行 ``[-command[6], command[7], command[8]]``，
+    因此对已转换的向量 (x, y, z)，末端局部旋转增量为 (x, -z, y)。
+    若从 WebXR 原始局部轴计算，先经过绕 X 轴 +90° 的坐标变换，
+    整体对应 (x, y, z) -> (x, -y, -z)。
+    默认姿态下夹爪局部 +Z 为前向、+X 为横向、+Y 为竖直方向。
+    按 B 标定后可分别旋转三根轴验证方向。
     """
 
     arm_pos_axis_map: tuple = (

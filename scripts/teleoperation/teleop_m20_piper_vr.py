@@ -97,6 +97,17 @@ parser.add_argument(
     help="Profile action manager, low-level policy, IK, scene, simulation and render separately.",
 )
 add_fisheye_args(parser, include_panorama=True)
+parser.add_argument("--vr-display", action="store_true")
+parser.add_argument("--vr-quality", choices=("sd", "balanced", "hd"), default="hd",
+                    help="VR atlas and camera resolution preset (balanced 1.5x, hd 2x).")
+parser.add_argument("--vr-overview", action=argparse.BooleanOptionalAction, default=True,
+                    help="Include an external robot-following camera in the VR view.")
+parser.add_argument("--vr-overview-offset", type=float, nargs=3, default=(0.35, -1.55, 0.65),
+                    metavar=("X", "Y", "Z"), help="External camera eye relative to yaw-aligned robot root, metres.")
+parser.add_argument("--vr-overview-target", type=float, nargs=3, default=(0.55, 0.0, 0.05),
+                    metavar=("X", "Y", "Z"), help="External camera look-at target relative to robot root, metres.")
+parser.add_argument("--vr-wrist-focus", choices=("off", "hold"), default="off")
+parser.add_argument("--vr-transport", choices=("auto", "webrtc", "webcodecs"), default="auto")
 parser.add_argument("--follow-chest-camera", action="store_true", help=argparse.SUPPRESS)
 # 兼容旧启动命令：这三项现在已经是默认行为，保留为无操作开关，避免旧命令报错。
 parser.add_argument("--arm-clutch", action="store_true", help=argparse.SUPPRESS)
@@ -119,7 +130,23 @@ if args.ik_update_period < 0.0:
     parser.error("--ik-update-period must be >= 0")
 if args.fast_robot_hot_period <= 0.0:
     parser.error("--fast-robot-hot-period must be > 0")
+from vr_media.frame_source import atlas_layout
+vr_layout = atlas_layout(args.vr_quality)
+if args.vr_display:
+    # Honour explicit source-resolution overrides; the atlas still uses its selected preset.
+    scale = vr_layout["width"] / 960
+    for option, value in (
+        ("fisheye-width", int(480 * scale)), ("fisheye-height", int(300 * scale)),
+        ("panorama-width", vr_layout["regions"]["panorama"][2]),
+        ("panorama-height", vr_layout["regions"]["panorama"][3]),
+    ):
+        if not any(arg == "--" + option or arg.startswith("--" + option + "=") for arg in sys.argv[1:]):
+            setattr(args, option.replace("-", "_"), value)
+    if np.linalg.norm(np.array(args.vr_overview_offset) - np.array(args.vr_overview_target)) < 0.01:
+        parser.error("VR overview eye and target must differ")
 validate_fisheye_args(parser, args, include_panorama=True)
+if args.vr_display and args.fisheye_rig == "none":
+    parser.error("--vr-display requires a fisheye rig")
 prefer_cpu_for_single_env_teleop(args)
 args.enable_cameras = bool(
     getattr(args, "enable_cameras", False)
@@ -209,8 +236,8 @@ def main():
 
     main_shows_front = camera_view in {"chest", "both"}
     main_shows_wrist = camera_view == "wrist"
-    needs_front_camera = main_shows_front or args.show_front_camera
-    needs_wrist_camera = main_shows_wrist or args.show_wrist_camera
+    needs_front_camera = main_shows_front or args.show_front_camera or args.vr_display
+    needs_wrist_camera = main_shows_wrist or args.show_wrist_camera or args.vr_display
     if needs_front_camera:
         from rl_training.tasks.manager_based.locomotion.highlevel.high_level_env_cfg import (
             HighLevelSceneCfg,
@@ -223,14 +250,18 @@ def main():
         nav_cfg.prim_path = "{ENV_REGEX_NS}/Robot/base_link/nav_camera"
         nav_cfg.data_types = ["rgb"]
         nav_cfg.update_period = 0.0
-        nav_cfg.width = max(160, int(args.front_window_width))
-        nav_cfg.height = max(120, int(args.front_window_height))
+        if args.vr_display:
+            nav_cfg.width, nav_cfg.height = vr_layout["regions"]["front"][2:]
+        else:
+            nav_cfg.width = max(160, int(args.front_window_width))
+            nav_cfg.height = max(120, int(args.front_window_height))
         env_cfg.scene.nav_camera = nav_cfg
     if needs_wrist_camera:
+        wrist_width, wrist_height = vr_layout["regions"]["wrist"][2:] if args.vr_display else (224, 224)
         if is_as2w_piperx_task(args.task):
             arm_cfg = make_as2w_piperx_wrist_camera(
-                width=224,
-                height=224,
+                width=wrist_width,
+                height=wrist_height,
                 update_period=0.0,
             )
         else:
@@ -239,12 +270,28 @@ def main():
             )
 
             arm_cfg = make_wrist_camera(
-                width=224,
-                height=224,
+                width=wrist_width,
+                height=wrist_height,
                 update_period=0.0,
             )
         arm_cfg.data_types = ["rgb"]
         env_cfg.scene.arm_camera = arm_cfg
+
+    overview_enabled = args.vr_display and args.vr_overview
+    if overview_enabled:
+        from rl_training.tasks.manager_based.locomotion.highlevel.config.low_shelf_place.scene_cfg import (
+            make_workcell_camera,
+        )
+        overview_width, overview_height = vr_layout["regions"]["overview"][2:]
+        overview_cfg = make_workcell_camera(
+            width=overview_width, height=overview_height, update_period=0.0,
+            with_depth=False, pos=tuple(args.vr_overview_offset), target=tuple(args.vr_overview_target),
+            clipping_range=(0.05, 20.0),
+        )
+        overview_cfg.prim_path = "{ENV_REGEX_NS}/VROverviewCamera"
+        overview_cfg.spawn.focal_length = 16.0
+        overview_cfg.update_latest_camera_pose = True
+        env_cfg.scene.vr_overview_camera = overview_cfg
 
     fisheye_mount_pos = _resolve_fisheye_mount_pos()
     fisheye_spec = add_fisheye_rig(
@@ -300,6 +347,8 @@ def main():
     fisheye_display = TeleopFisheyeDisplay(
         fisheye_spec,
         show_panorama=args.show_panorama,
+        stream_images=args.vr_display,
+        overview_scene_key="vr_overview_camera" if overview_enabled else None,
         panorama_width=args.panorama_width,
         panorama_height=args.panorama_height,
         show_wrist_camera=args.show_wrist_camera and not main_shows_wrist,
@@ -329,7 +378,21 @@ def main():
     # ── 2. 创建 VR 设备 ────────────────────────────────────────────────
     # 默认值即当前最舒服的组合：
     #   --no-stick-shaping --arm-clutch --body-clutch
-    device_cfg = VRLocoManipTeleopCfg()
+    publisher = None
+    if args.vr_display:
+        from vr_media.frame_source import AtlasPublisher
+        publisher = AtlasPublisher(quality=args.vr_quality)
+        publisher.reset()
+        import atexit
+        atexit.register(publisher.close)
+    device_cfg = VRLocoManipTeleopCfg(
+        vr_display=args.vr_display,
+        vr_transport=args.vr_transport,
+        vr_wrist_focus=args.vr_wrist_focus,
+        vr_panorama_mirror=args.fisheye_rig in ("two", "dual"),
+        vr_layout=vr_layout,
+        vr_overview=overview_enabled,
+    )
     print(
         "[VR feel] "
         f"stick_shaping={device_cfg.stick_shaping_enabled} "
@@ -409,7 +472,24 @@ def main():
     print("  左 X / 左 Y    重置环境 + 命令清零")
     print("=" * 56 + "\n")
 
+    if overview_enabled:
+        from isaaclab.utils.math import quat_apply, yaw_quat
+        overview_eye = torch.tensor(args.vr_overview_offset, dtype=torch.float32, device=env.device).expand(args.num_envs, -1)
+        overview_target = torch.tensor(args.vr_overview_target, dtype=torch.float32, device=env.device).expand(args.num_envs, -1)
+        overview_camera = env.scene.sensors["vr_overview_camera"]
+
+        def update_overview_pose():
+            robot = env.scene["robot"]
+            root = robot.data.root_pos_w
+            yaw = yaw_quat(robot.data.root_quat_w)
+            overview_camera.set_world_poses_from_view(
+                root + quat_apply(yaw, overview_eye),
+                root + quat_apply(yaw, overview_target),
+            )
+
     env.reset()
+    if overview_enabled:
+        update_overview_pose()
     teleop_interface.reset()
     action_term.recalibrate()
     profiler.reset_clock()
@@ -424,6 +504,9 @@ def main():
                 #          Δbh, Δbp, Δbr, gripper]
                 cmd13: np.ndarray = teleop_interface.advance()   # (13,)
 
+                if overview_enabled:
+                    with profiler.measure("vr_overview_pose_ms"):
+                        update_overview_pose()
                 if teleoperation_active:
                     actions = (
                         torch.tensor(cmd13, dtype=torch.float32, device=env.device)
@@ -448,10 +531,18 @@ def main():
                         env.sim.render()
 
                 fisheye_display.update(env)
+                if publisher is not None:
+                    with profiler.measure("vr_publish_ms"):
+                        publisher.publish(fisheye_display.stream_snapshot())
                 step_count += 1
 
                 if should_reset:
                     env.reset()
+                    if overview_enabled:
+                        update_overview_pose()
+                    if publisher is not None:
+                        publisher.reset()
+                        fisheye_display.invalidate_stream_frames()
                     teleop_interface.reset()
                     action_term.recalibrate()
                     should_reset = False
@@ -465,6 +556,8 @@ def main():
             print(f"[Teleop] Error during simulation step: {e}")
             raise
 
+    if publisher is not None:
+        publisher.close()
     fisheye_display.save_ui_snapshots()
     fisheye_display.close()
     camera_rig.close()

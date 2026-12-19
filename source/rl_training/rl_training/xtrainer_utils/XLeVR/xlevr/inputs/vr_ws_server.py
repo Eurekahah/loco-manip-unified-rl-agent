@@ -139,6 +139,27 @@ class VRWebSocketServer(BaseInputProvider):
     
     async def websocket_handler(self, websocket, path=None):
         """Handle WebSocket connections from VR controllers."""
+        request_path = path or getattr(websocket, "path", None) or getattr(getattr(websocket, "request", None), "path", "")
+        if request_path == "/h264":
+            if not getattr(self, "media_enabled", False):
+                await websocket.close(code=1008, reason="Media disabled")
+                return
+            try:
+                async with websockets.connect("ws://127.0.0.1:8444/h264", compression=None, max_size=4 * 1024 * 1024) as media:
+                    async def forward_media():
+                        async for packet in media:
+                            await asyncio.wait_for(websocket.send(packet), timeout=0.5)
+
+                    tasks = [asyncio.create_task(forward_media()), asyncio.create_task(websocket.wait_closed())]
+                    try:
+                        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        for task in tasks:
+                            task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+            except (OSError, asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
+                pass
+            return
         client_address = websocket.remote_address
         logger.info(f"VR client connected: {client_address}")
         self.clients.add(websocket)

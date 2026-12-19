@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>XLeVR USB media probe</title>
+<style>
+body { background: #111; color: #eee; font: 18px sans-serif; margin: 24px; }
+video, canvas { width: min(100%, 960px); display: block; background: black; }
+pre { white-space: pre-wrap; }
+</style>
+<button id="start">Start H.264 USB test</button>
+<button id="fallback">Start WebCodecs H.264 USB test</button>
+<canvas id="canvas" width="960" height="720"></canvas>
+<script src="/h264_receiver.js"></script>
+<video id="video" autoplay muted playsinline></video>
+<pre id="stats">Waiting</pre>
+<script>
+let pc, timer;
+async function start() {
+  clearInterval(timer);
+  if (pc) pc.close();
+  const cfg = await (await fetch('/config')).json();
+  pc = new RTCPeerConnection({iceServers:cfg.iceServers, iceTransportPolicy: 'relay'});
+  pc.onicecandidateerror = e => console.log('ICE error', e.errorCode, e.errorText);
+  const transceiver = pc.addTransceiver('video', {direction: 'recvonly'});
+  transceiver.setCodecPreferences(RTCRtpReceiver.getCapabilities('video').codecs.filter(c => c.mimeType.toLowerCase() === 'video/h264'));
+  pc.ontrack = e => { video.srcObject = new MediaStream([e.track]); video.play().catch(console.error); };
+  await pc.setLocalDescription(await pc.createOffer());
+  await new Promise(resolve => {
+    if (pc.iceGatheringState === 'complete') return resolve();
+    pc.addEventListener('icegatheringstatechange', () => {
+      if (pc.iceGatheringState === 'complete') resolve();
+    });
+    setTimeout(resolve, 10000);
+  });
+  const answer = await fetch('/offer', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(pc.localDescription)});
+  if (!answer.ok) throw Error(await answer.text());
+  await pc.setRemoteDescription(await answer.json());
+  timer = setInterval(async () => {
+    const report = await pc.getStats();
+    const result = {secure: isSecureContext, state: pc.connectionState};
+    report.forEach(s => {
+      if (s.type === 'transport' && s.selectedCandidatePairId) {
+        const pair = report.get(s.selectedCandidatePairId);
+        result.local = report.get(pair.localCandidateId);
+        result.remote = report.get(pair.remoteCandidateId);
+      }
+      if (s.type === 'inbound-rtp' && s.kind === 'video') {
+        result.codec = report.get(s.codecId)?.mimeType;
+        result.framesDecoded = s.framesDecoded;
+        result.fps = s.framesPerSecond;
+        result.packetsLost = s.packetsLost;
+      }
+    });
+    stats.textContent = JSON.stringify(result, null, 2);
+    window.mediaStats = result;
+  }, 1000);
+}
+let receiver;
+document.getElementById('fallback').onclick = async () => {
+  pc?.close(); clearInterval(timer); receiver?.close();
+  const {layout} = await (await fetch("/config")).json();
+  canvas.width = layout.width; canvas.height = layout.height;
+  let frames = 0;
+  receiver = new H264Receiver('ws://' + location.host + '/h264', canvas, () => {
+    window.mediaStats = {codec:'video/H264', framesDecoded:++frames, width:canvas.width, height:canvas.height, secure:isSecureContext};
+    stats.textContent = JSON.stringify(window.mediaStats);
+  }, () => {}, layout);
+};
+document.getElementById('start').onclick = () => start().catch(e => stats.textContent = String(e));
+</script>
+</html>

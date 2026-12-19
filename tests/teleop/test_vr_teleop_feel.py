@@ -360,9 +360,28 @@ class TestArmSignal(unittest.TestCase):
         dev = self.make(arm_clutch_enabled=False)
         out = self.feed(dev, np.zeros(3), [0.0, np.pi / 2.0, 0.0])
         self.assertTrue(np.all(np.isfinite(out[6:9])))
-        self.assertAlmostEqual(out[6], np.pi / 2.0)
+        self.assertAlmostEqual(out[6], 0.0)
         self.assertAlmostEqual(out[7], 0.0)
-        self.assertAlmostEqual(out[8], 0.0)
+        self.assertAlmostEqual(out[8], np.pi / 2.0)
+
+    def test_arm_rotation_axes_match_gripper_frame(self):
+        dev = self.make(arm_clutch_enabled=False)
+
+        # r_diff_local 已完成 VR -> sim 轴对齐；TeleopLLAction 随后会执行
+        # [-command6, command7, command8]。以下 command 值最终对应
+        # gripper_base 局部旋转向量 (x, y, z)。
+        np.testing.assert_allclose(
+            self.feed(dev, np.zeros(3), [0.2, 0.0, 0.0])[6:9],
+            [-0.2, 0.0, 0.0],
+        )
+        np.testing.assert_allclose(
+            self.feed(dev, np.zeros(3), [0.0, 0.2, 0.0])[6:9],
+            [0.0, 0.0, 0.2],
+        )
+        np.testing.assert_allclose(
+            self.feed(dev, np.zeros(3), [0.0, 0.0, 0.2])[6:9],
+            [0.0, -0.2, 0.0],
+        )
 
     def test_reset_clears_clutch(self):
         dev = self.make()
