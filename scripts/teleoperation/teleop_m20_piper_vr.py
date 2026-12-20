@@ -15,8 +15,11 @@ if str(TOOLS_DIR) not in sys.path:
 
 from fisheye_cli import DEFAULT_FISHEYE_MOUNT_POS, add_fisheye_args, validate_fisheye_args
 from teleop_cli import (
+    add_debug_vis_args,
     add_standstill_filter_args,
+    apply_debug_vis_args,
     apply_standstill_filter_args,
+    debug_vis_enabled,
     prefer_cpu_for_single_env_teleop,
 )
 
@@ -96,6 +99,7 @@ parser.add_argument(
     action="store_true",
     help="Profile action manager, low-level policy, IK, scene, simulation and render separately.",
 )
+add_debug_vis_args(parser)
 add_fisheye_args(parser, include_panorama=True)
 parser.add_argument("--vr-display", action="store_true")
 parser.add_argument("--vr-quality", choices=("sd", "balanced", "hd"), default="hd",
@@ -322,11 +326,8 @@ def main():
         ),
     )
 
-    # 第一人称视角下 EE 目标箭头贴近镜头，会遮挡整个画面；遥操不需要该 marker。
-    env_cfg.actions.pre_trained_pick_action.debug_vis = False
-    env_cfg.actions.pre_trained_pick_action.debug_vis_ee_target_only = False
-    if getattr(env_cfg, "commands", None) is not None and hasattr(env_cfg.commands, "ee_pose"):
-        env_cfg.commands.ee_pose.debug_vis = False
+    show_debug_vis = debug_vis_enabled(args)
+    apply_debug_vis_args(env_cfg, args)
     term_cfg = env_cfg.actions.pre_trained_pick_action
     # VR 遥操：执行端采用"绝对目标 = 标定基准 + 手柄偏移"语义（不滚动累加），
     # 避免手柄微小偏差被积分放大到极限；键盘脚本不设置此项，保持增量语义
@@ -336,7 +337,6 @@ def main():
     term_cfg.relative_ik_commands = bool(args.relative_ik)
     term_cfg.low_level_ee_actions.controller.command_type = "pose"
     term_cfg.low_level_ee_actions.controller.use_relative_mode = bool(args.relative_ik)
-    term_cfg.low_level_ee_actions.debug_vis = False
     term_cfg.ik_update_period_s = args.ik_update_period
     h85 = "H85D435" in args.task
     if h85:
@@ -349,16 +349,20 @@ def main():
         configure_h85(env_cfg, asset_directory.name)
         configure_home_safety(env_cfg)
     env = gym.make(args.task, cfg=env_cfg).unwrapped
-    # 保险：关闭 Manager 级 debug 订阅，覆盖 command/action term 自己创建的 marker。
+    # Command markers are disabled above to avoid duplicating the EE target.
     env.command_manager.set_debug_vis(False)
-    env.action_manager.set_debug_vis(False)
-    # 再隐藏整个 /Visuals 调试层，避免已经 spawn 的 marker prim 仍然可见。
+    env.action_manager.set_debug_vis(show_debug_vis)
+    # 默认隐藏整个 /Visuals 调试层；显式开启时确保父节点可见。
     import omni.usd
     from pxr import UsdGeom
 
     visuals_prim = omni.usd.get_context().get_stage().GetPrimAtPath("/Visuals")
     if visuals_prim.IsValid():
-        UsdGeom.Imageable(visuals_prim).MakeInvisible()
+        imageable = UsdGeom.Imageable(visuals_prim)
+        if show_debug_vis:
+            imageable.MakeVisible()
+        else:
+            imageable.MakeInvisible()
     # gym.make 可能持有自己的 cfg 副本；运行期再写一次，确保 render_interval 真正生效。
     env.cfg.sim.render_interval = int(args.render_interval)
     env.sim.cfg.render_interval = int(args.render_interval)

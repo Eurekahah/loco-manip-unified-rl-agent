@@ -93,3 +93,6 @@ conda run --no-capture-output -n env_isaac_lab cmd /c `
 - 名义评测关闭了 push/外力；带 push 评测只跑 600 步。
 - EE 姿态误差高于旧策略，若机械臂末端姿态是主任务，需要针对 EE 姿态再调权重或继续微调。
 - 本次没有做真实样机测试，也没有验证支架承载和疲劳寿命。
+
+启动接管专项测试见
+[`as2w_piperx_headmount_h85d435_startup_test_zh.md`](as2w_piperx_headmount_h85d435_startup_test_zh.md)。

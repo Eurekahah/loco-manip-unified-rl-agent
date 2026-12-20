@@ -14,7 +14,11 @@ import isaaclab.utils.math as math_utils
 from isaaclab.assets import Articulation
 from isaaclab.managers import ActionTerm, ActionTermCfg, ObservationGroupCfg, ObservationManager
 from isaaclab.markers import VisualizationMarkers
-from isaaclab.markers.config import BLUE_ARROW_X_MARKER_CFG, GREEN_ARROW_X_MARKER_CFG
+from isaaclab.markers.config import (
+    BLUE_ARROW_X_MARKER_CFG,
+    FRAME_MARKER_CFG,
+    GREEN_ARROW_X_MARKER_CFG,
+)
 from isaaclab.utils import configclass
 from isaaclab.utils.assets import check_file_path, read_file
 import rl_training.tasks.manager_based.locomotion.highlevel.mdp as mdp
@@ -23,6 +27,7 @@ from rl_training.tasks.manager_based.locomotion.highlevel.mdp.low_level_policy_a
     LowLevelPolicyActionBase,
 )
 from rl_training.tasks.manager_based.locomotion.highlevel.mdp.low_level_replay import (
+    ll_command_world,
     push_ee_target_to_ik,
 )
 
@@ -307,22 +312,30 @@ class PreTrainedPickWBCAction(LowLevelPolicyActionBase):
                 self.base_vel_visualizer = VisualizationMarkers(marker_cfg)
 
             if not hasattr(self, "ee_goal_visualizer"):
-                # EE 目标位姿（红色箭头，沿X轴指示朝向）
-                from isaaclab.markers.config import RED_ARROW_X_MARKER_CFG
-                marker_cfg = RED_ARROW_X_MARKER_CFG.copy()
-                marker_cfg.prim_path = "/Visuals/Actions/ee_goal"
-                marker_cfg.markers["arrow"].scale = (0.3, 0.3, 0.3)
+                marker_cfg = FRAME_MARKER_CFG.replace(
+                    prim_path="/Visuals/Actions/ee_goal_pose"
+                )
+                marker_cfg.markers["frame"].scale = (0.1, 0.1, 0.1)
                 self.ee_goal_visualizer = VisualizationMarkers(marker_cfg)
+            if not hasattr(self, "ee_current_visualizer"):
+                marker_cfg = FRAME_MARKER_CFG.replace(
+                    prim_path="/Visuals/Actions/ee_current_pose"
+                )
+                marker_cfg.markers["frame"].scale = (0.1, 0.1, 0.1)
+                self.ee_current_visualizer = VisualizationMarkers(marker_cfg)
 
             self.base_vel_goal_visualizer.set_visibility(True)
             self.base_vel_visualizer.set_visibility(True)
             self.ee_goal_visualizer.set_visibility(True)
+            self.ee_current_visualizer.set_visibility(True)
         else:
             if hasattr(self, "base_vel_goal_visualizer"):
                 self.base_vel_goal_visualizer.set_visibility(False)
                 self.base_vel_visualizer.set_visibility(False)
             if hasattr(self, "ee_goal_visualizer"):
                 self.ee_goal_visualizer.set_visibility(False)
+            if hasattr(self, "ee_current_visualizer"):
+                self.ee_current_visualizer.set_visibility(False)
 
     def _debug_vis_callback(self, event):
         if not self.robot.is_initialized:
@@ -342,19 +355,25 @@ class PreTrainedPickWBCAction(LowLevelPolicyActionBase):
         self.base_vel_visualizer.visualize(base_pos_w, vel_arrow_quat, vel_arrow_scale)
 
         # ── ee_pose 目标可视化 ✅ ──────────────────────────────────────
-        ee_goal_pos  = self.ll_command[:, 3:6]   # (N, 3)
-        ee_goal_quat = self.ll_command[:, 6:10]  # (N, 4) wxyz
+        # Marker poses must be in world coordinates; ll_command is root-relative.
+        ee_command_w = ll_command_world(self)
+        ee_goal_pos = ee_command_w[:, 3:6]   # (N, 3)
+        ee_goal_quat = ee_command_w[:, 6:10]  # (N, 4) wxyz
+        ee_current_pos = self.robot.data.body_pos_w[:, self._ee_body_idx]
+        ee_current_quat = self.robot.data.body_quat_w[:, self._ee_body_idx]
+        self.ee_current_visualizer.visualize(ee_current_pos, ee_current_quat)
 
         # 四元数全零时（reset后还没收到命令）跳过可视化，避免除零
         valid_mask = torch.norm(ee_goal_quat, dim=-1) > 0.1
         if valid_mask.any():
             # 归一化四元数防止marker变形
-            ee_goal_quat_norm = torch.nn.functional.normalize(ee_goal_quat, dim=-1)
-            # marker scale 固定，不随命令变化
-            ee_marker_scale = torch.tensor(
-                [[0.3, 0.3, 0.3]], device=self.device
-            ).expand(self.num_envs, -1)
-            self.ee_goal_visualizer.visualize(ee_goal_pos, ee_goal_quat_norm, ee_marker_scale)
+            valid_ids = valid_mask.nonzero(as_tuple=False).squeeze(-1)
+            ee_goal_quat_norm = torch.nn.functional.normalize(
+                ee_goal_quat[valid_ids], dim=-1
+            )
+            self.ee_goal_visualizer.visualize(
+                ee_goal_pos[valid_ids], ee_goal_quat_norm
+            )
 
     """
     Internal helpers.

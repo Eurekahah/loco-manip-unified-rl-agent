@@ -7,8 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from scripts.tools.teleop_cli import (
+    add_debug_vis_args,
     add_standstill_filter_args,
+    apply_debug_vis_args,
     apply_standstill_filter_args,
+    debug_vis_enabled,
     prefer_cpu_for_single_env_teleop,
 )
 from scripts.tools.fisheye_cli import add_fisheye_args, bottom_row_layout
@@ -76,6 +79,67 @@ def test_multi_env_keeps_device() -> None:
 
     assert not prefer_cpu_for_single_env_teleop(multi_env, argv=[])
     assert multi_env.device == "cuda:0"
+
+
+def test_debug_vis_defaults_off() -> None:
+    parser = argparse.ArgumentParser()
+    add_debug_vis_args(parser)
+
+    args = parser.parse_args([])
+
+    assert not args.debug_vis
+    assert not args.debug_vis_ee_target_only
+    assert not debug_vis_enabled(args)
+
+
+def test_debug_vis_ee_target_only_enables_visualization() -> None:
+    parser = argparse.ArgumentParser()
+    add_debug_vis_args(parser)
+    args = parser.parse_args(["--debug-vis-ee-target-only"])
+
+    assert debug_vis_enabled(args)
+
+
+def test_apply_debug_vis_args_configures_action_term() -> None:
+    parser = argparse.ArgumentParser()
+    add_debug_vis_args(parser)
+    args = parser.parse_args(["--debug-vis-ee-target-only"])
+    action_term = SimpleNamespace(
+        debug_vis=False,
+        debug_vis_ee_target_only=False,
+        low_level_ee_actions=SimpleNamespace(debug_vis=True),
+    )
+    env_cfg = SimpleNamespace(
+        actions=SimpleNamespace(pre_trained_pick_action=action_term),
+        commands=SimpleNamespace(ee_pose=SimpleNamespace(debug_vis=True)),
+    )
+
+    assert apply_debug_vis_args(env_cfg, args)
+    assert action_term.debug_vis
+    assert action_term.debug_vis_ee_target_only
+    assert not env_cfg.commands.ee_pose.debug_vis
+    assert not action_term.low_level_ee_actions.debug_vis
+
+
+def test_apply_debug_vis_args_defaults_to_disabled() -> None:
+    parser = argparse.ArgumentParser()
+    add_debug_vis_args(parser)
+    args = parser.parse_args([])
+    action_term = SimpleNamespace(
+        debug_vis=True,
+        debug_vis_ee_target_only=True,
+        low_level_ee_actions=SimpleNamespace(debug_vis=True),
+    )
+    env_cfg = SimpleNamespace(
+        actions=SimpleNamespace(pre_trained_pick_action=action_term),
+        commands=SimpleNamespace(ee_pose=SimpleNamespace(debug_vis=True)),
+    )
+
+    assert apply_debug_vis_args(env_cfg, args)
+    assert not action_term.debug_vis
+    assert not action_term.debug_vis_ee_target_only
+    assert not env_cfg.commands.ee_pose.debug_vis
+    assert not action_term.low_level_ee_actions.debug_vis
 
 
 def test_teleop_fisheye_defaults() -> None:

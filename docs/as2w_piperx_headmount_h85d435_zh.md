@@ -168,6 +168,8 @@ logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435/
 20k 迭代已完成，最终评测（随机全姿态、固定速度、带 push 抗扰、与原 HeadMount
 checkpoint 的同条件对比）见
 [`as2w_piperx_headmount_h85d435_training_eval_zh.md`](as2w_piperx_headmount_h85d435_training_eval_zh.md)。
+零命令接管启动测试见
+[`as2w_piperx_headmount_h85d435_startup_test_zh.md`](as2w_piperx_headmount_h85d435_startup_test_zh.md)。
 
 ## 6. HeadMount checkpoint 回放测试
 

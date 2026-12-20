@@ -14,8 +14,11 @@ if str(TOOLS_DIR) not in sys.path:
 
 from fisheye_cli import DEFAULT_FISHEYE_MOUNT_POS, add_fisheye_args, validate_fisheye_args
 from teleop_cli import (
+    add_debug_vis_args,
     add_standstill_filter_args,
+    apply_debug_vis_args,
     apply_standstill_filter_args,
+    debug_vis_enabled,
     prefer_cpu_for_single_env_teleop,
 )
 
@@ -87,6 +90,7 @@ parser.add_argument(
     action="store_true",
     help="Profile action manager, low-level policy, IK, scene, simulation and render separately.",
 )
+add_debug_vis_args(parser)
 add_fisheye_args(parser, include_panorama=True)
 add_standstill_filter_args(parser)
 AppLauncher.add_app_launcher_args(parser)
@@ -244,24 +248,25 @@ def main():
         ),
     )
 
-    env_cfg.actions.pre_trained_pick_action.debug_vis = False
-    env_cfg.actions.pre_trained_pick_action.debug_vis_ee_target_only = False
-    if getattr(env_cfg, "commands", None) is not None and hasattr(env_cfg.commands, "ee_pose"):
-        env_cfg.commands.ee_pose.debug_vis = False
-    env_cfg.actions.pre_trained_pick_action.low_level_ee_actions.debug_vis = False
+    show_debug_vis = debug_vis_enabled(args)
+    apply_debug_vis_args(env_cfg, args)
     env_cfg.actions.pre_trained_pick_action.ik_update_period_s = args.ik_update_period
     env = gym.make(args.task, cfg=env_cfg).unwrapped
     env.cfg.sim.render_interval = int(args.render_interval)
     env.sim.cfg.render_interval = int(args.render_interval)
     env.command_manager.set_debug_vis(False)
-    env.action_manager.set_debug_vis(False)
+    env.action_manager.set_debug_vis(show_debug_vis)
 
     import omni.usd
     from pxr import UsdGeom
 
     visuals_prim = omni.usd.get_context().get_stage().GetPrimAtPath("/Visuals")
     if visuals_prim.IsValid():
-        UsdGeom.Imageable(visuals_prim).MakeInvisible()
+        imageable = UsdGeom.Imageable(visuals_prim)
+        if show_debug_vis:
+            imageable.MakeVisible()
+        else:
+            imageable.MakeInvisible()
 
     camera_rig = _TeleopCameraRig(env, args.camera_view)
     fisheye_display = TeleopFisheyeDisplay(

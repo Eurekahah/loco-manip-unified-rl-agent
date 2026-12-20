@@ -85,6 +85,8 @@ python scripts\teleoperation\teleop_m20_piper_keyboard.py `
 | `--width` / `--height` | 1280 / 720 | GUI 初始尺寸；预览窗口按运行时实际主窗口尺寸排布 |
 | `--render-interval` | 4 | 每 4 个物理步渲染一次 |
 | `--max-steps` | 0 | 0 表示一直运行；用于 smoke test 时设小值 |
+| `--debug-vis` | 关闭 | 显示底盘速度箭头，以及 EE 目标/当前位姿坐标轴 |
+| `--debug-vis-ee-target-only` | 关闭 | 只显示 EE 目标/当前位姿坐标轴，并自动开启 debug-vis |
 
 ### 主视口
 
@@ -310,7 +312,8 @@ AS2W-PiperX 复用与 M20 完全相同的 13 维高层遥操接口（`[vx, vy, w
 |---|---|
 | 普通版任务 ID | `AS2W-PiperX-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
 | HeadMount 任务 ID | `AS2W-PiperX-HeadMount-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
-| H85D435 任务 ID | `AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
+| H85D435 平地兼容任务 | `AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0`（同时注册了 `Isaac-` 前缀别名） |
+| H85D435 四模型任务 | `...-Attitude-Teleop-History-v0`、`...-Stairs-Teleop-History-v0`、`...-Rough-Teleop-History-v0`、`...-Rough-Hard-Teleop-History-v0` |
 | HeadMount env cfg | `source/rl_training/rl_training/tasks/manager_based/locomotion/highlevel/config/as2w_piperx_headmount_teleop/env_cfg.py` |
 | H85D435 env cfg | `source/rl_training/rl_training/tasks/manager_based/locomotion/highlevel/config/as2w_piperx_headmount_h85d435_teleop/env_cfg.py` |
 | HeadMount 默认低层策略 | `logs/rsl_rl/history_anchor_as2w_piperx_headmount/2026-11-29_22-21-37_headmount_rigid_20k_1460/exported_deploy/policy.pt` |
@@ -341,6 +344,46 @@ conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\tele
   --task AS2W-PiperX-HeadMount-Teleop-History-v0 `
   --num_envs 1 --camera-view free --fisheye-rig four
 ```
+
+### H85D435 专用遥操
+
+H85D435 任务使用完整 `AS2W_PiperX_HeadMount_H85D435` 资产、H85D435 命令几何，
+以及当前最优的平地速度/height/pitch attitude 策略。该策略训练分布为
+`vx=[-1,1]`、`vy=[-1,1]`、`wz=[-1,1]`、`height=[0.33,0.45] m`、
+`pitch=[-0.35,0.35] rad`、`roll=0`，因此 H85D435 teleop 对这些命令做了相同限幅；
+侧移和转向可用，roll 仍固定为 0。
+
+```powershell
+# H85D435 键盘遥操
+conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\teleop_m20_piper_keyboard.py `
+  --task AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0 `
+  --num_envs 1 --camera-view free --fisheye-rig four
+
+# H85D435 VR 遥操
+conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\teleop_m20_piper_vr.py `
+  --task AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0 `
+  --num_envs 1 --camera-view free --fisheye-rig four
+```
+
+四类 H85D435 模型推荐使用统一启动器，启动器会自动选择任务、地形、命令限幅和默认
+`exported_deploy/policy.pt`：
+
+```powershell
+python scripts\teleoperation\teleop_as2w_h85d435.py `
+  --model attitude --interface vr --num_envs 1
+
+python scripts\teleoperation\teleop_as2w_h85d435.py `
+  --model stairs --interface vr --num_envs 1
+
+python scripts\teleoperation\teleop_as2w_h85d435.py `
+  --model rough --interface vr --num_envs 1
+
+python scripts\teleoperation\teleop_as2w_h85d435.py `
+  --model rough-hard --interface vr --num_envs 1
+```
+
+`--interface keyboard` 切换到键盘入口；`--list-models` 查看默认策略路径；
+`--policy <exported_deploy/policy.pt>` 临时覆盖模型。
 
 AS2W 全景默认安装在 `base_link` 车尾上方 `(-0.24, 0.0, 0.28) m`，可用
 `--fisheye-mount-pos X Y Z` 覆盖。前后双目使用：

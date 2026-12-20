@@ -10,6 +10,17 @@
 | 2 | `History-Adaptation-AS2W-PiperX-HeadMount-Flex-v0` | `local_headmount_flex_20k` | 20000 |
 | 3 | `History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Attitude-v0` | `local_headmount_h85d435_attitude_20k` | 20000 |
 
+H85D435 多地形无楼梯训练在楼梯模型之后追加：
+
+| 顺序 | 队列 key | 任务 | 迭代 |
+|---|---|---|---|
+| 4 | `h85d435_rough_rehab` | `History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Easy-v0` | 1000 |
+| 5 | `h85d435_rough_main` | `History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-v0` | 10000 |
+| 6 | `h85d435_rough_hard` | `History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Rough-Hard-v0` | 4000 |
+
+三段训练从楼梯最佳 `model_3000.pt` 热启动，机械臂 IK 目标作为扰动，
+不增加 `ee_position_tracking` / `ee_orientation_tracking` 奖励。
+
 原版 `History-Adaptation-AS2W-PiperX-v0` 本机已有完整 20k 结果
 （`logs/rsl_rl/history_anchor_as2w_piperx/2026-11-26_21-45-28_remote4096_20k/model_19999.pt`），
 所以不重复排队。

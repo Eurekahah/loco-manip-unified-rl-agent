@@ -1,6 +1,6 @@
 # Copyright (c) 2025 Deep Robotics
 # SPDX-License-Identifier: BSD-3-Clause
-"""Probe the M20 teleoperation-style command distribution and roll-course shutdown.
+"""Probe a task's teleoperation-style command distribution.
 
 Usage::
 
@@ -66,6 +66,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         f"yaw={vel_term.cfg.rel_only_ang_z_envs:.2f} "
         f"uniform={1.0 - sum([vel_term.cfg.rel_zero_cmd_envs, vel_term.cfg.rel_only_lin_x_envs, vel_term.cfg.rel_only_lin_y_envs, vel_term.cfg.rel_only_ang_z_envs]):.2f}"
     )
+    if not vel_term.special_command_sampling_enabled:
+        raise RuntimeError("task does not enable zero/pure-axis command sampling")
     print(
         f"[probe] pose: default_ratio={pose_term.cfg.rel_default_pose_envs:.2f} "
         f"height={pose_term.cfg.height_range} pitch={pose_term.cfg.pitch_range} "
@@ -74,9 +76,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
 
     if tuple(pose_term.cfg.roll_range) != (0.0, 0.0):
         raise RuntimeError(f"roll_range should be (0, 0), got {pose_term.cfg.roll_range}")
-    if env_cfg.curriculum.body_pose_roll_range_s3 is not None:
+    if getattr(env_cfg.curriculum, "body_pose_roll_range_s3", None) is not None:
         raise RuntimeError("body_pose_roll_range_s3 curriculum is still enabled")
-    if env_cfg.curriculum.body_roll_rew_s3 is not None:
+    if getattr(env_cfg.curriculum, "body_roll_rew_s3", None) is not None:
         raise RuntimeError("body_roll_rew_s3 curriculum is still enabled")
 
     # Open the height/pitch ranges in this probe instance so the random half of the
@@ -155,14 +157,24 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         print(f"    {name:<8} {count / total:.3f}")
     print(f"    default pose ratio {default_pose_count / total:.3f}")
 
-    expected = {"zero": 0.2, "vx": 0.15, "vy": 0.15, "yaw": 0.15, "uniform": 0.35}
+    expected = {
+        "zero": vel_term.cfg.rel_zero_cmd_envs,
+        "vx": vel_term.cfg.rel_only_lin_x_envs,
+        "vy": vel_term.cfg.rel_only_lin_y_envs,
+        "yaw": vel_term.cfg.rel_only_ang_z_envs,
+    }
+    expected["uniform"] = 1.0 - sum(expected.values())
     for name, ratio in expected.items():
         observed = counts[name] / total
         if abs(observed - ratio) > args_cli.tolerance:
             raise RuntimeError(f"{name} ratio {observed:.3f} outside {ratio:.3f} +/- {args_cli.tolerance}")
     pose_ratio = default_pose_count / total
-    if abs(pose_ratio - 0.5) > args_cli.tolerance:
-        raise RuntimeError(f"default pose ratio {pose_ratio:.3f} outside 0.5 +/- {args_cli.tolerance}")
+    expected_pose_ratio = pose_term.cfg.rel_default_pose_envs
+    if abs(pose_ratio - expected_pose_ratio) > args_cli.tolerance:
+        raise RuntimeError(
+            f"default pose ratio {pose_ratio:.3f} outside "
+            f"{expected_pose_ratio:.3f} +/- {args_cli.tolerance}"
+        )
 
     print("[probe] sample rows: [vx, vy, yaw, height, pitch, roll, default_pose, category]")
     for i in range(min(12, env.num_envs)):
