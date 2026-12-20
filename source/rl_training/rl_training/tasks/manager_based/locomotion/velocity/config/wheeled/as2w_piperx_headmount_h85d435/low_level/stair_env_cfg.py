@@ -78,16 +78,33 @@ def _pyramid_stairs(proportion: float, step_height_range: tuple[float, float], *
     )
 
 
-def _terrain_importer(flat: float, up: float, down: float, up_height: tuple[float, float], down_height: tuple[float, float]):
-    generator = _stair_terrain_generator(
-        {
-            "flat": terrain_gen.MeshPlaneTerrainCfg(proportion=flat, size=(8.0, 8.0)),
-            "pyramid_stairs": _pyramid_stairs(down, down_height, inverted=False),
-            "pyramid_stairs_inv": _pyramid_stairs(up, up_height, inverted=True),
-        }
-    )
+def _terrain_importer(
+    flat: float,
+    up: float,
+    down: float,
+    up_height: tuple[float, float],
+    down_height: tuple[float, float],
+    *,
+    max_init_terrain_level: int = 0,
+):
+    sub_terrains = {}
+    if flat > 0.0:
+        sub_terrains["flat"] = terrain_gen.MeshPlaneTerrainCfg(proportion=flat, size=(8.0, 8.0))
+    if down > 0.0:
+        sub_terrains["pyramid_stairs"] = _pyramid_stairs(
+            down,
+            down_height,
+            inverted=False,
+        )
+    if up > 0.0:
+        sub_terrains["pyramid_stairs_inv"] = _pyramid_stairs(
+            up,
+            up_height,
+            inverted=True,
+        )
+    generator = _stair_terrain_generator(sub_terrains)
     importer = _stair_terrain_importer(generator)
-    importer.max_init_terrain_level = 0
+    importer.max_init_terrain_level = max_init_terrain_level
     return importer
 
 
@@ -111,6 +128,20 @@ class H85D435StairEasySceneCfg(H85D435StairSceneCfg):
         0.10,
         (0.03, 0.08),
         (0.03, 0.06),
+    )
+
+
+@configclass
+class H85D435StairLongSceneCfg(H85D435StairSceneCfg):
+    """Mixed refinement with an initial curriculum cap above level zero."""
+
+    terrain = _terrain_importer(
+        0.30,
+        0.50,
+        0.20,
+        (0.04, 0.12),
+        (0.04, 0.10),
+        max_init_terrain_level=4,
     )
 
 
@@ -367,6 +398,15 @@ class AS2WPiperXH85D435StairEasyEnvCfg(_H85D435StairBaseEnvCfg):
 @configclass
 class AS2WPiperXH85D435StairEnvCfg(_H85D435StairBaseEnvCfg):
     pass
+
+
+@configclass
+class AS2WPiperXH85D435StairLongEnvCfg(_H85D435StairBaseEnvCfg):
+    """Long mixed fine-tune with a warm-started curriculum."""
+
+    scene: H85D435StairLongSceneCfg = H85D435StairLongSceneCfg(
+        num_envs=4096, env_spacing=2.5
+    )
 
 
 @configclass

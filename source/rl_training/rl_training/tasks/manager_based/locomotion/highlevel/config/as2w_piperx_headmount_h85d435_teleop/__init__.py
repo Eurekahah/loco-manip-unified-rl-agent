@@ -4,6 +4,12 @@
 
 import gymnasium as gym
 
+from .model_profiles import (
+    LEGACY_ENV_CFG_CLASS,
+    LEGACY_TASK_ID,
+    MODEL_PROFILES,
+)
+
 
 _RUNNER_CFG = (
     "rl_training.tasks.manager_based.locomotion.highlevel.config.high_level.agents."
@@ -11,22 +17,21 @@ _RUNNER_CFG = (
 )
 
 
-gym.register(
-    id="AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0",
-    entry_point="isaaclab.envs:ManagerBasedRLEnv",
-    disable_env_checker=True,
-    kwargs={
-        "env_cfg_entry_point": f"{__name__}.env_cfg:AS2WPiperXH85D435TeleopEnvCfg",
-        "rsl_rl_cfg_entry_point": _RUNNER_CFG,
-    },
-)
+_TELEOP_TASKS = {
+    # Backward-compatible flat attitude task.
+    LEGACY_TASK_ID: LEGACY_ENV_CFG_CLASS,
+    **{profile.task_id: profile.env_cfg_class for profile in MODEL_PROFILES.values()},
+}
 
-gym.register(
-    id="Isaac-AS2W-PiperX-HeadMount-H85D435-Teleop-History-v0",
-    entry_point="isaaclab.envs:ManagerBasedRLEnv",
-    disable_env_checker=True,
-    kwargs={
-        "env_cfg_entry_point": f"{__name__}.env_cfg:AS2WPiperXH85D435TeleopEnvCfg",
-        "rsl_rl_cfg_entry_point": _RUNNER_CFG,
-    },
-)
+
+for _task_id, _cfg_name in _TELEOP_TASKS.items():
+    for _registered_id in (_task_id, f"Isaac-{_task_id}"):
+        gym.register(
+            id=_registered_id,
+            entry_point="isaaclab.envs:ManagerBasedRLEnv",
+            disable_env_checker=True,
+            kwargs={
+                "env_cfg_entry_point": f"{__name__}.env_cfg:{_cfg_name}",
+                "rsl_rl_cfg_entry_point": _RUNNER_CFG,
+            },
+        )

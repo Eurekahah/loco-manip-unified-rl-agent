@@ -398,6 +398,10 @@ self.included_actuators = set(cfg.params.pop("included_actuators", ("joint", "wh
 | `rel_zero_cmd_envs` / `rel_only_lin_x_envs` / `rel_only_lin_y_envs` / `rel_only_ang_z_envs` | **全部 0（默认）** |
 
 > ⚠️ Anchor 用的是 `FlatEnvWBCConfigV4`，它的类名不在 `("FlatEnvWBCConfig", "FlatEnvWBCConfig_PLAY")` 里 ⇒ **没有启用分层采样**。不要照抄 `0.2/0.15/0.15/0.15`。
+>
+> 2026-12-13 补充：这只是旧 Anchor / rough 基线的迁移兼容口径，不是纯轴采样的
+> 负面实验结论。H85D435 新增的 `Rough-Axis-v0` / `Rough-Hard-Axis-v0` 会显式启用
+> `0.20 zero + 0.15 vx + 0.15 vy + 0.15 yaw + 0.35 uniform`；原任务保持不变。
 
 **`ee_pose`**（`HeightInvariantEECommand`）
 
@@ -773,7 +777,8 @@ logs/probe/as2w/<YYYYMMDD-HHMMSS>/
 6. **`HeightInvariantEECommand` 里 `find_bodies("gripper_base")` 是硬编码**；AS2W 恰好同名，若改夹爪名要同步。
 7. **EE 碰撞盒坐标语义**：局部系，原点世界 z = `sampled_height`，机体在其下方 ⇒ z 为负。别照抄原 run 的 `[0.0, 0.5]`。
 8. **`rel_standing_envs=0.02` 不是 `0.15`**：0.15 是课程终值，不是初值。
-9. **不要启用分层速度采样**（`rel_zero_cmd_envs` 等）—— Anchor 没有用。
+9. **旧 Anchor / rough 基线不要启用分层速度采样**（`rel_zero_cmd_envs` 等）——
+   Anchor 没有用。需要纯轴训练时使用显式的 `Rough-Axis-v0` 任务，不要修改旧基线。
 10. **`bad_orientation_2` 在 `mdp/events.py`**，不在 terminations。
 11. **资产当前 `self_collision=False`、`enabled_self_collisions=False`**；M20 是 `True`。开启会显著影响计算量与稳定性，必须 A/B。
 12. **轮半径 0.09 → 0.077 的差异不要用「整体下移高度区间」来抵消** —— 那是把一个单位换算藏进语义无关参数里，正是本文要消灭的问题。

@@ -41,6 +41,15 @@ def track_lin_vel_xy_exp(
     return reward
 
 
+def track_lin_vel_xy_single_exp(
+    env: ManagerBasedRLEnv, std: float, command_name: str, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
+) -> torch.Tensor:
+    """Track planar body-frame velocity with one exponential kernel."""
+    asset = env.scene[asset_cfg.name]
+    error = env.command_manager.get_command(command_name)[:, :2] - asset.data.root_lin_vel_b[:, :2]
+    return torch.exp(-error.square().sum(dim=1) / std**2)
+
+
 def track_ang_vel_z_exp(
     env: ManagerBasedRLEnv, std: float, command_name: str, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
 ) -> torch.Tensor:
@@ -620,12 +629,13 @@ def feet_air_time_capped(
     sensor_cfg: SceneEntityCfg,
     threshold: float,
     max_bonus: float = 0.1,
+    signed: bool = False,
 ) -> torch.Tensor:
     """Reward swing time above a threshold, capped to prevent unnaturally slow steps."""
     contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
     first_contact = contact_sensor.compute_first_contact(env.step_dt)[:, sensor_cfg.body_ids]
     last_air_time = contact_sensor.data.last_air_time[:, sensor_cfg.body_ids]
-    bonus = torch.clamp(last_air_time - threshold, max=max_bonus)
+    bonus = torch.clamp(last_air_time - threshold, min=None if signed else 0.0, max=max_bonus)
     reward = torch.sum(bonus * first_contact, dim=1)
     reward *= torch.norm(env.command_manager.get_command(command_name), dim=1) > 0.1
     return reward

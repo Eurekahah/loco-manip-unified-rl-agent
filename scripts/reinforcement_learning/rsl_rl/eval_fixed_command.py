@@ -1,7 +1,7 @@
 # Copyright (c) 2025 Deep Robotics
 # SPDX-License-Identifier: BSD-3-Clause
 #
-"""固定命令 eval：把 vx/vy/wz 钉死，测"同命令下"的回报、速度误差与终止构成。
+"""固定命令 eval：把 3D 或 5D 命令钉死，测同命令下的回报、误差与终止构成。
 
 为什么需要它
 ------------
@@ -13,6 +13,7 @@
 
 * 每回合回报 / 回合长度 / 每秒回报（与 `Train/mean_reward[_/time]` 同口径，但命令固定）；
 * 线速度 xy 误差与 yaw 角速度误差（与 `Metrics/base_velocity/error_vel_*` 同定义）；
+* 可选 5D 机身高度/pitch 命令，以及 static/slow/fast 三种 IK 目标模式；
 * 终止构成（倾角 / 高度 / 出界 / 超时）。
 
 怎么保证"命令真的固定"
@@ -39,6 +40,10 @@ push / reset 外力**保留**（= 任务原始强度），只在观测侧关掉�
 
     # 多档命令（分号分隔）与 JSON 落盘
     ... --commands "1.0,0,0;3.0,0,0;0,0,0;0.8,0.6,0.6" --out /tmp/eval.json
+
+    # 5D 固定命令：vx,vy,wz,height,pitch
+    ... --commands "0.3,0,0,0.4466,0;0.6,0.2,0.3,0.40,-0.1" \
+        --arm-mode slow --out /tmp/eval_5d.json
 
 默认三档：巡航 1.0 m/s、高速 3.0 m/s、站立 0（都在训练末段 vx ±4 的范围内）。
 每个 checkpoint 一个进程（一个 Isaac env），要比较多个 checkpoint 就并行/串行跑多次，
@@ -104,10 +109,17 @@ parser.add_argument(
     "--commands",
     type=str,
     default=DEFAULT_COMMANDS,
-    help='分号分隔的固定命令，元素是 "vx,vy,wz"（m/s, m/s, rad/s）',
+    help='分号分隔的固定命令，元素是 "vx,vy,wz" 或 "vx,vy,wz,height,pitch"',
+)
+parser.add_argument(
+    "--arm-mode",
+    choices=("keep", "static", "slow", "fast"),
+    default="keep",
+    help="机械臂 IK 目标模式：keep=沿用任务配置，static=固定锚点，slow/fast=不同速度的随机目标",
 )
 parser.add_argument("--label", type=str, default=None, help="表里的策略名（默认取 checkpoint 的父目录名）")
 parser.add_argument("--out", type=str, default=None, help="把结果 JSON 写到这里")
+parser.add_argument("--trajectory", action="store_true", help="Save per-environment stair trajectory including the final warmup.")
 parser.add_argument(
     "--stair_metrics",
     action="store_true",
@@ -119,11 +131,29 @@ parser.add_argument(
     default=True,
     help="是否启用 M20 轮/腿动作项的静止低速滤波（默认启用，便于 A/B 对比）",
 )
+parser.add_argument(
+    "--terrain-type",
+    default=None,
+    help="只评测一个生成的 sub-terrain，例如 flat、random_rough、boxes。",
+)
+parser.add_argument(
+    "--difficulty-range",
+    default=None,
+    help="覆盖固定地形难度，格式 'low,high'。",
+)
+parser.add_argument(
+    "--center-reset",
+    action="store_true",
+    default=False,
+    help="reset 到地形中心，并清零初始姿态和速度。",
+)
 # append RSL-RL cli arguments / AppLauncher cli args
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 # --checkpoint 由 cli_args.add_rsl_rl_args 提供（默认 None），这里只做"必填"校验
+if args_cli.trajectory and (not args_cli.out or not args_cli.stair_metrics):
+    parser.error("--trajectory requires --out and --stair_metrics")
 if not args_cli.checkpoint:
     parser.error("必须给 --checkpoint <run 目录>/model_<iter>.pt（训练 checkpoint，不是 exported_deploy/）")
 # clear out sys.argv for Hydra
@@ -143,23 +173,68 @@ from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
 from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlVecEnvWrapper  # noqa: E402
 from rsl_rl.runners import OnPolicyRunnerHis  # noqa: E402
 
+from rl_training.tasks.manager_based.locomotion.velocity.config.wheeled.as2w_piperx_headmount.profile import (
+    AS2W_PIPERX_PROFILE,
+)
 import rl_training.tasks  # noqa: F401,E402
 
 
-def parse_commands(spec: str) -> list[tuple[float, float, float]]:
-    """``"1.0,0,0;0,0,0"`` → ``[(1.0, 0.0, 0.0), (0.0, 0.0, 0.0)]``。"""
-    out: list[tuple[float, float, float]] = []
+def parse_commands(
+    spec: str,
+) -> list[tuple[float, float, float, float | None, float | None]]:
+    """Parse 3D or 5D fixed commands.
+
+    Accepted chunks are ``vx,vy,wz`` or ``vx,vy,wz,height,pitch``.  A 3D
+    command keeps the task's body-pose command distribution unchanged.
+    """
+    out: list[tuple[float, float, float, float | None, float | None]] = []
     for chunk in spec.split(";"):
         chunk = chunk.strip()
         if not chunk:
             continue
         vals = [float(x) for x in chunk.split(",")]
-        if len(vals) != 3:
-            raise ValueError(f"命令格式应为 'vx,vy,wz'，收到 {chunk!r}")
-        out.append((vals[0], vals[1], vals[2]))
+        if len(vals) == 3:
+            out.append((vals[0], vals[1], vals[2], None, None))
+        elif len(vals) == 5:
+            out.append((vals[0], vals[1], vals[2], vals[3], vals[4]))
+        else:
+            raise ValueError(
+                f"命令格式应为 'vx,vy,wz' 或 'vx,vy,wz,height,pitch'，收到 {chunk!r}"
+            )
     if not out:
         raise ValueError("至少要给一档命令")
     return out
+
+
+def _configure_arm_command(env_cfg, mode: str) -> None:
+    """Set the IK target distribution before the environment is created."""
+    if mode == "keep":
+        return
+    ee_cfg = env_cfg.commands.ee_pose
+    if mode == "static":
+        anchor = AS2W_PIPERX_PROFILE.ee_anchor
+        ee_cfg.ranges.p_l = (anchor.p_l, anchor.p_l)
+        ee_cfg.ranges.p_pitch = (anchor.p_pitch, anchor.p_pitch)
+        ee_cfg.ranges.p_yaw = (anchor.p_yaw, anchor.p_yaw)
+        ee_cfg.ranges.o_roll = (0.0, 0.0)
+        ee_cfg.ranges.o_pitch = (0.0, 0.0)
+        ee_cfg.ranges.o_yaw = (0.0, 0.0)
+        ee_cfg.ranges.T_traj = (1.0, 1.0)
+        ee_cfg.resampling_time_range = (1.0e9, 1.0e9)
+        return
+
+    ee_cfg.ranges.p_l = AS2W_PIPERX_PROFILE.ee_workspace[0]
+    ee_cfg.ranges.p_pitch = AS2W_PIPERX_PROFILE.ee_workspace[1]
+    ee_cfg.ranges.p_yaw = AS2W_PIPERX_PROFILE.ee_workspace[2]
+    ee_cfg.ranges.o_roll = (-0.3927, 0.3927)
+    ee_cfg.ranges.o_pitch = (-0.3927, 0.3927)
+    ee_cfg.ranges.o_yaw = (-3.1416, 3.1416)
+    if mode == "slow":
+        ee_cfg.resampling_time_range = (4.0, 6.0)
+        ee_cfg.ranges.T_traj = (1.5, 3.0)
+    else:
+        ee_cfg.resampling_time_range = (1.5, 3.0)
+        ee_cfg.ranges.T_traj = (0.6, 1.5)
 
 
 def _fmt(value: float | None, spec: str = ".3f") -> str:
@@ -174,6 +249,45 @@ def _configure_low_speed_filter(action_cfg, enabled: bool) -> bool:
         return False
     filt.enabled = enabled
     return True
+
+
+def _configure_eval_terrain(env_cfg, args) -> None:
+    """Pin one terrain category and an optional center reset for comparable eval."""
+    generator = env_cfg.scene.terrain.terrain_generator
+    if args.terrain_type is not None:
+        if generator is None:
+            raise ValueError("--terrain-type requires a generated terrain task.")
+        if args.terrain_type not in generator.sub_terrains:
+            raise ValueError(
+                f"terrain {args.terrain_type!r} not found; available="
+                f"{list(generator.sub_terrains.keys())}"
+            )
+        selected = generator.sub_terrains[args.terrain_type]
+        selected.proportion = 1.0
+        generator.sub_terrains = {args.terrain_type: selected}
+        generator.num_rows = 1
+        generator.num_cols = 1
+        generator.curriculum = False
+
+    if args.difficulty_range is not None:
+        if generator is None:
+            raise ValueError("--difficulty-range requires a generated terrain task.")
+        low, high = (float(value) for value in args.difficulty_range.split(","))
+        if not 0.0 <= low <= high <= 1.0:
+            raise ValueError("--difficulty-range must satisfy 0 <= low <= high <= 1.")
+        generator.difficulty_range = (low, high)
+
+    if args.center_reset:
+        reset_term = getattr(env_cfg.events, "randomize_reset_base", None)
+        if reset_term is None:
+            raise ValueError("--center-reset requires randomize_reset_base.")
+        pose_range = reset_term.params["pose_range"]
+        for key in ("x", "y", "z", "roll", "pitch", "yaw"):
+            pose_range[key] = (0.0, 0.0)
+        velocity_range = reset_term.params.get("velocity_range")
+        if velocity_range is not None:
+            for key in tuple(velocity_range):
+                velocity_range[key] = (0.0, 0.0)
 
 
 @hydra_task_config(args_cli.task, args_cli.agent)
@@ -208,6 +322,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         env_cfg.scene.terrain.terrain_generator.num_rows = 5
         env_cfg.scene.terrain.terrain_generator.num_cols = 5
         env_cfg.scene.terrain.terrain_generator.curriculum = False
+    _configure_eval_terrain(env_cfg, args_cli)
+    _configure_arm_command(env_cfg, args_cli.arm_mode)
 
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg)
@@ -230,6 +346,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     policy = runner.get_inference_policy(device=device)
 
     term = unwrapped.command_manager.get_term("base_velocity")
+    body_term = unwrapped.command_manager.get_term("body_pose")
+    try:
+        ee_term = unwrapped.command_manager.get_term("ee_pose")
+    except ValueError:
+        ee_term = None
+    body_resample_original = body_term._resample_command
     # 回合 reset 也不重采样（每个 step 前还会重写一次命令缓冲，双保险）
     term._resample_command = lambda env_ids: None  # noqa: ARG005
 
@@ -263,11 +385,21 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     rows: list[dict] = []
 
     for cmd in commands:
-        cmd_t = torch.tensor(cmd, device=device, dtype=torch.float32).repeat(n_envs, 1)
+        cmd_t = torch.tensor(cmd[:3], device=device, dtype=torch.float32).repeat(n_envs, 1)
+        body_t = None
+        if cmd[3] is not None and cmd[4] is not None:
+            body_t = torch.tensor(
+                [cmd[3], cmd[4], 0.0], device=device, dtype=torch.float32
+            ).repeat(n_envs, 1)
+            body_term._resample_command = lambda env_ids: None  # noqa: ARG005
+        else:
+            body_term._resample_command = body_resample_original
 
         def pin_and_step(actions: torch.Tensor | None):
             """写死命令 → （可选）施加动作 → 返回新 obs。"""
             term.vel_command_b[:] = cmd_t
+            if body_t is not None:
+                body_term.command[:] = body_t
             if actions is None:
                 actions = torch.zeros(n_envs, env.num_actions, device=device)
             with torch.inference_mode():
@@ -281,22 +413,42 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
 
         # 1) 清场（丢弃上一档命令留下的回合）→ 2) 预热（重填 history、让瞬态过去）→ 3) 再清场
         term.vel_command_b[:] = cmd_t
+        if body_t is not None:
+            body_term.command[:] = body_t
         obs = force_episode_boundary(obs)
         for _ in range(args_cli.warmup):
             obs = pin_and_step(policy(obs))
         obs = force_episode_boundary(obs)
         # 4) 边界 reset 后机器人还要落稳；再预热一次，位移统计才不含 reset 瞬态
+        trajectory = []
+        def record_trajectory():
+            if args_cli.trajectory:
+                root = robot.data.root_pos_w - unwrapped.scene.env_origins
+                wheels = robot.data.body_pos_w[:, stair_foot_ids] - unwrapped.scene.env_origins[:, None, :]
+                forces = stair_sensor.data.net_forces_w[:, stair_sensor_foot_ids]
+                heading = robot.data.heading_w[:, None]
+                trajectory.append(torch.cat((root, wheels.flatten(1), forces.flatten(1), heading), dim=1).clone().cpu())
         for _ in range(args_cli.warmup):
+            record_trajectory()
             obs = pin_and_step(policy(obs))
 
         ret = torch.zeros(n_envs, device=device)
         ep_len = torch.zeros(n_envs, device=device)
         err_xy_sum = torch.zeros(n_envs, device=device)
         err_yaw_sum = torch.zeros(n_envs, device=device)
+        height_err_sum = torch.zeros((), device=device)
+        pitch_err_sum = torch.zeros((), device=device)
+        ee_pos_err_sum = torch.zeros((), device=device)
+        ee_orn_err_sum = torch.zeros((), device=device)
+        metric_samples = 0
         ep_returns: list[float] = []
         ep_lengths: list[float] = []
         steps_xy: list[torch.Tensor] = []
         steps_yaw: list[torch.Tensor] = []
+        actual_yaw = []
+        actual_command = []
+        unwrapped_heading = torch.zeros(n_envs, device=device)
+        previous_heading = robot.data.heading_w.clone()
         term_counts = {name: 0 for name in term_names}
         start_xy = robot.data.root_pos_w[:, :2].clone()
         start_heading = robot.data.heading_w.clone()
@@ -314,11 +466,18 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             }
 
         for _ in range(args_cli.steps):
+            record_trajectory()
             # 误差用"动作施加前"的状态算，避免把 done env 的 reset 状态算进来
             lin_vel = robot.data.root_lin_vel_b[:, :2]
             ang_vel_z = robot.data.root_ang_vel_b[:, 2]
             err_xy = torch.norm(cmd_t[:, :2] - lin_vel, dim=-1)
             err_yaw = torch.abs(cmd_t[:, 2] - ang_vel_z)
+            actual_yaw.append(ang_vel_z.clone())
+            actual_command.append(term.command[:, 2].clone())
+            heading = robot.data.heading_w.clone()
+            delta = heading - previous_heading
+            unwrapped_heading += torch.atan2(torch.sin(delta), torch.cos(delta))
+            previous_heading = heading
             if stair_state is not None:
                 root_z_gain = robot.data.root_pos_w[:, 2] - stair_state["start_root_z"]
                 stair_state["root_z_gain_sum"] += root_z_gain
@@ -341,8 +500,24 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
                 )
                 stair_state["samples"] += 1
             term.vel_command_b[:] = cmd_t
+            if body_t is not None:
+                body_term.command[:] = body_t
             with torch.inference_mode():
                 obs, rew, dones, _ = env.step(policy(obs))
+            body_metrics = getattr(body_term, "metrics", {})
+            height_metric = body_metrics.get("height_error_mean")
+            pitch_metric = body_metrics.get("pitch_error_mean")
+            if isinstance(height_metric, torch.Tensor) and isinstance(pitch_metric, torch.Tensor):
+                height_err_sum += height_metric.float().mean()
+                pitch_err_sum += pitch_metric.float().mean()
+            if ee_term is not None:
+                ee_metrics = getattr(ee_term, "metrics", {})
+                ee_pos_metric = ee_metrics.get("position_error")
+                ee_orn_metric = ee_metrics.get("orientation_error")
+                if isinstance(ee_pos_metric, torch.Tensor) and isinstance(ee_orn_metric, torch.Tensor):
+                    ee_pos_err_sum += ee_pos_metric.float().mean()
+                    ee_orn_err_sum += ee_orn_metric.float().mean()
+            metric_samples += 1
             ret += rew
             ep_len += 1.0
             err_xy_sum += err_xy
@@ -362,6 +537,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
                 err_xy_sum[done] = 0.0
                 err_yaw_sum[done] = 0.0
 
+        if args_cli.trajectory:
+            import numpy as np
+            record_trajectory()
+            if not args_cli.out or not args_cli.stair_metrics:
+                raise ValueError("--trajectory requires --out and --stair_metrics")
+            np.save(f"{args_cli.out}.cmd{len(rows)}.npy", torch.stack(trajectory).numpy())
         n_ep = len(ep_returns)
         disp_xy = float(torch.norm(robot.data.root_pos_w[:, :2] - start_xy, dim=1).mean())
         disp_yaw = float((robot.data.heading_w - start_heading).abs().mean())
@@ -423,7 +604,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             "label": label,
             "checkpoint": ckpt,
             "task": task_name,
-            "command": {"vx": cmd[0], "vy": cmd[1], "wz": cmd[2]},
+            "command": {
+                "vx": cmd[0],
+                "vy": cmd[1],
+                "wz": cmd[2],
+                "height": cmd[3],
+                "pitch": cmd[4],
+                "roll": 0.0 if cmd[3] is not None else None,
+            },
             "episodes": n_ep,
             "ep_return": float(sum(ep_returns) / n_ep) if n_ep else None,
             "ep_length": float(sum(ep_lengths) / n_ep) if n_ep else None,
@@ -432,6 +620,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             ),
             "err_vel_xy": float(torch.stack(steps_xy).mean()),
             "err_vel_yaw": float(torch.stack(steps_yaw).mean()),
+            "actual_yaw_mean": float(torch.stack(actual_yaw).mean()),
+            "actual_yaw_env_means": torch.stack(actual_yaw).mean(0).tolist(),
+            "actual_command_yaw_mean": float(torch.stack(actual_command).mean()),
+            "yaw_mae_env": (torch.stack(actual_yaw) - cmd_t[:, 2]).abs().mean(0).tolist(),
+            "yaw_sign_hit": float((torch.stack(actual_yaw) * cmd_t[:, 2] > 0).float().mean()) if cmd[2] else None,
+            "unwrapped_heading_env": unwrapped_heading.tolist(),
+            "body_height_error_m": float(height_err_sum / max(metric_samples, 1)),
+            "body_pitch_error_rad": float(pitch_err_sum / max(metric_samples, 1)),
+            "ee_position_error_m": float(ee_pos_err_sum / max(metric_samples, 1)),
+            "ee_orientation_error_rad": float(ee_orn_err_sum / max(metric_samples, 1)),
             "disp_xy": disp_xy,
             "disp_yaw": disp_yaw,
             "termination_rate": {k: (v / n_ep if n_ep else None) for k, v in term_counts.items()},
@@ -440,9 +638,17 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         }
         rows.append(row)
         print(
-            f"[RESULT] cmd=({cmd[0]:+.2f},{cmd[1]:+.2f},{cmd[2]:+.2f})  "
+            f"[RESULT] cmd=({cmd[0]:+.2f},{cmd[1]:+.2f},{cmd[2]:+.2f}"
+            + (
+                f",{cmd[3]:.4f},{cmd[4]:+.3f})"
+                if cmd[3] is not None and cmd[4] is not None
+                else ")"
+            )
+            + "  "
             f"episodes={n_ep}  ep_return={_fmt(row['ep_return'])}  ep_len={_fmt(row['ep_length'], '.1f')}  "
             f"err_xy={row['err_vel_xy']:.4f}  err_yaw={row['err_vel_yaw']:.4f}  "
+            f"height_err={row['body_height_error_m']:.4f}m  pitch_err={row['body_pitch_error_rad']:.4f}rad  "
+            f"ee_pos={row['ee_position_error_m']:.4f}m  "
             f"disp_xy={row['disp_xy']:.3f}m  disp_yaw={row['disp_yaw']:.3f}rad  "
             f"摔倒={sum(term_counts.get(k, 0) for k in ('bad_orientation_2', 'root_height_below_minimum')) / max(n_ep, 1):.4f}"
         )
@@ -458,7 +664,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     # ---------------- 汇总表（Markdown） ----------------
     print("\n### 固定命令 eval —— " + label)
     print()
-    print("| 命令 (vx,vy,wz) | 回合数 | 每回合回报 | 回合长度 | 回报/秒 | `error_vel_xy` | `error_vel_yaw` | 摔倒率 |")
+    print("| 命令 (vx,vy,wz[,height,pitch]) | 回合数 | 每回合回报 | 回合长度 | 回报/秒 | `error_vel_xy` | `error_vel_yaw` | 摔倒率 |")
     print("|---|---|---|---|---|---|---|---|")
     for r in rows:
         c = r["command"]

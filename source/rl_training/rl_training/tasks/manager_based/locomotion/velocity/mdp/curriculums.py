@@ -283,6 +283,38 @@ def apply_range_stages(
         )
 
 
+def apply_body_pose_stages(
+    env: ManagerBasedRLEnv,
+    env_ids: Sequence[int],
+    command_name: str,
+    stages: Sequence[dict],
+) -> None:
+    """Advance a ``BodyPoseCommand`` through preset range stages.
+
+    ``BodyPoseCommandCfg`` stores its ranges directly on the command cfg rather
+    than under a nested ``ranges`` object, so ``apply_range_stages`` cannot be
+    used for it.  This term keeps the same monotonic-stage semantics while
+    writing ``height_range`` / ``pitch_range`` / ``roll_range`` directly.
+    """
+    term_cfg = env.command_manager.get_term(command_name).cfg
+    active = [stage for stage in stages if env.common_step_counter > stage["num_steps"]]
+    if not active:
+        return
+    target = active[-1]["ranges"]
+    changed = []
+    for name, value in target.items():
+        value = tuple(value) if isinstance(value, (list, tuple)) else value
+        if getattr(term_cfg, name) != value:
+            setattr(term_cfg, name, value)
+            changed.append(f"{name}={value}")
+    if changed:
+        print(
+            f"[curriculum] {command_name} ranges enter stage "
+            f"(num_steps={active[-1]['num_steps']}, step={env.common_step_counter}): "
+            + ", ".join(changed)
+        )
+
+
 def _scale_nested(obj, s: float):
     """把嵌套的数值 / 区间按比例 s 缩放（tuple/list/dict 递归）。"""
     if isinstance(obj, dict):
