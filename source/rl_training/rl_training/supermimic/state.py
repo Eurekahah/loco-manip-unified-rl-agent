@@ -36,6 +36,16 @@ GOAL_MODE_DIMS = {
 REWARD_AUX_DIM = 18
 """Leg torques (12), wheel contact forces (4), and contact counts (2)."""
 
+OFFICIAL_PROPRIO_NOISE_HALF_WIDTHS = (0.05, 0.20, 0.01, 0.50, 0.0)
+"""Official uniform-noise half-widths in
+``[gravity(3), ang_vel(3), joint_pos(N), joint_vel(N), actions(A)]`` order.
+"""
+
+WM_REPRESENTATION_MODES = (
+    "compact_velocity22",
+    "official_gencoord",
+)
+
 
 def goal_dim_for_mode(mode: str) -> int:
     """Number of values stored for each future goal frame."""
@@ -56,41 +66,114 @@ class StateLayout:
     num_feet: int = 4
     observation_mode: str = "full"
     reward_aux_dim: int = 0
+    wm_representation_mode: str = "compact_velocity22"
+
+    def __post_init__(self) -> None:
+        if self.wm_representation_mode not in WM_REPRESENTATION_MODES:
+            raise ValueError(
+                "unknown wm_representation_mode="
+                f"{self.wm_representation_mode!r}; expected "
+                f"{WM_REPRESENTATION_MODES}"
+            )
+        if (
+            self.wm_representation_mode == "official_gencoord"
+            and self.reward_aux_dim != 0
+        ):
+            raise ValueError(
+                "official_gencoord state layout requires reward_aux_dim=0"
+            )
+
+    @property
+    def is_official_gencoord(self) -> bool:
+        return self.wm_representation_mode == "official_gencoord"
+
+    @property
+    def aux_state(self) -> slice:
+        if not self.is_official_gencoord:
+            raise AttributeError("aux_state is only defined for official_gencoord")
+        return slice(0, 7)
+
+    @property
+    def rep_state(self) -> slice:
+        if not self.is_official_gencoord:
+            raise AttributeError("rep_state is only defined for official_gencoord")
+        return slice(7, self.state_dim)
+
+    @property
+    def rep_state_dim(self) -> int:
+        if not self.is_official_gencoord:
+            raise AttributeError(
+                "rep_state_dim is only defined for official_gencoord"
+            )
+        return 10 + 2 * self.num_joints
+
+    @property
+    def root_pos(self) -> slice:
+        if not self.is_official_gencoord:
+            raise AttributeError("root_pos is only defined for official_gencoord")
+        return slice(0, 3)
+
+    @property
+    def root_quat(self) -> slice:
+        if not self.is_official_gencoord:
+            raise AttributeError("root_quat is only defined for official_gencoord")
+        return slice(3, 7)
 
     @property
     def lin_vel(self) -> slice:
+        if self.is_official_gencoord:
+            # [root_pos(3), root_quat(4), z(1), gravity(3), v_b(3), ...]
+            return slice(11, 14)
         return slice(0, 3)
 
     @property
     def ang_vel(self) -> slice:
+        if self.is_official_gencoord:
+            return slice(14, 17)
         return slice(3, 6)
 
     @property
     def gravity(self) -> slice:
+        if self.is_official_gencoord:
+            return slice(8, 11)
         return slice(6, 9)
 
     @property
     def joint_pos(self) -> slice:
+        if self.is_official_gencoord:
+            return slice(17, 17 + self.num_joints)
         return slice(9, 9 + self.num_joints)
 
     @property
     def joint_vel(self) -> slice:
+        if self.is_official_gencoord:
+            start = 17 + self.num_joints
+            return slice(start, start + self.num_joints)
         return slice(9 + self.num_joints, 9 + 2 * self.num_joints)
 
     @property
     def body_height(self) -> slice:
+        if self.is_official_gencoord:
+            # GenCoord z channel (identical to root_pos z after integration).
+            return slice(7, 8)
         return slice(9 + 2 * self.num_joints, 10 + 2 * self.num_joints)
 
     @property
     def state_dim(self) -> int:
+        if self.is_official_gencoord:
+            return 17 + 2 * self.num_joints
         return self.physical_dim + self.reward_aux_dim
 
     @property
     def physical_dim(self) -> int:
+        if self.is_official_gencoord:
+            return 17 + 2 * self.num_joints
         return 10 + 2 * self.num_joints
 
     @property
     def reward_aux(self) -> slice:
+        if self.is_official_gencoord:
+            return slice(self.state_dim, self.state_dim)
         return slice(self.physical_dim, self.state_dim)
 
     @property
@@ -115,6 +198,9 @@ class StateLayout:
 
     @property
     def history_step_dim(self) -> int:
+        if self.is_official_gencoord:
+            # Official proprio: gravity(3) + ang_vel(3) + q(N) + v(N) + action(A)
+            return 6 + 2 * self.num_joints + self.num_actions
         if self.observation_mode == "compact_motion":
             return 6 + 3 + 2 * 12 + self.num_actions
         if self.observation_mode != "full":
@@ -123,6 +209,8 @@ class StateLayout:
 
     @property
     def policy_obs_dim(self) -> int:
+        if self.is_official_gencoord:
+            return 6 + 2 * self.num_joints + self.num_actions
         if self.observation_mode == "compact_motion":
             # ang_vel + gravity + command + 12 leg positions + 12 leg velocities
             # + previous action. Fixed arm/EE/body-pose terms are omitted.
@@ -153,6 +241,10 @@ class StateLayout:
         body_height: torch.Tensor,
         reward_aux: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.is_official_gencoord:
+            raise ValueError(
+                "official_gencoord states are assembled from aux_state + rep_state"
+            )
         parts = [lin_vel, ang_vel, gravity, joint_pos, joint_vel, body_height]
         if self.reward_aux_dim > 0:
             if reward_aux is None:
@@ -164,6 +256,18 @@ class StateLayout:
 
     def state_scales(self, device: torch.device | str = "cpu") -> torch.Tensor:
         """Bryson-style scales used to balance the world-model loss."""
+        if self.is_official_gencoord:
+            parts = [
+                torch.full((3,), 0.01, device=device),  # root pos
+                torch.full((4,), 0.02, device=device),  # root quat
+                torch.full((1,), 0.01, device=device),  # z
+                torch.full((3,), 0.05, device=device),  # gravity
+                torch.full((3,), 0.20, device=device),  # body lin vel
+                torch.full((3,), 0.50, device=device),  # body ang vel
+                torch.full((self.num_joints,), 0.10, device=device),
+                torch.full((self.num_joints,), 1.00, device=device),
+            ]
+            return torch.cat(parts).to(device)
         parts = [
             torch.full((3,), 0.20),  # lin vel [m/s]
             torch.full((3,), 0.50),  # ang vel [rad/s]
@@ -246,6 +350,19 @@ def policy_obs_from_state(
 ) -> torch.Tensor:
     """Reconstruct the 83-D policy observation without the observation manager."""
     s = layout.split(state)
+    if layout.is_official_gencoord:
+        # Official proprio layout, in official order:
+        # [projected_gravity, base_ang_vel, joint_pos_rel, joint_vel, last_action]
+        return torch.cat(
+            [
+                s["gravity"],
+                s["ang_vel"],
+                s["joint_pos"],
+                s["joint_vel"],
+                prev_action,
+            ],
+            dim=-1,
+        )
     cmd = context[..., context_layout.command]
     if layout.observation_mode == "compact_motion":
         if leg_ids is None or len(leg_ids) != 12:
@@ -316,6 +433,60 @@ def compact_history_noise_bounds(
             torch.zeros(3, device=device),
         ]
     )
+
+
+def official_proprio_noise_bounds(
+    num_joints: int,
+    num_actions: int,
+    device: torch.device | str = "cpu",
+) -> torch.Tensor:
+    """Official uniform proprio-noise bounds in raw sensor units."""
+    return torch.cat(
+        [
+            torch.full(
+                (3,),
+                OFFICIAL_PROPRIO_NOISE_HALF_WIDTHS[0],
+                device=device,
+            ),
+            torch.full(
+                (3,),
+                OFFICIAL_PROPRIO_NOISE_HALF_WIDTHS[1],
+                device=device,
+            ),
+            torch.full(
+                (num_joints,),
+                OFFICIAL_PROPRIO_NOISE_HALF_WIDTHS[2],
+                device=device,
+            ),
+            torch.full(
+                (num_joints,),
+                OFFICIAL_PROPRIO_NOISE_HALF_WIDTHS[3],
+                device=device,
+            ),
+            torch.full(
+                (num_actions,),
+                OFFICIAL_PROPRIO_NOISE_HALF_WIDTHS[4],
+                device=device,
+            ),
+        ]
+    )
+
+
+def add_official_proprio_noise(
+    obs: torch.Tensor,
+    num_joints: int,
+    num_actions: int,
+) -> torch.Tensor:
+    bounds = official_proprio_noise_bounds(
+        num_joints, num_actions, obs.device
+    )
+    if obs.shape[-1] != bounds.numel():
+        raise ValueError(
+            f"expected official proprio width {bounds.numel()}, "
+            f"got {obs.shape[-1]}"
+        )
+    noise = (torch.rand_like(obs) * 2.0 - 1.0) * bounds
+    return obs + noise.detach()
 
 
 def add_compact_current_proprio_noise(
@@ -522,6 +693,17 @@ def history_step_from_state(
 ) -> torch.Tensor:
     """Reconstruct one 70-D adaptation-history frame."""
     s = layout.split(state)
+    if layout.is_official_gencoord:
+        return torch.cat(
+            [
+                s["gravity"],
+                s["ang_vel"],
+                s["joint_pos"],
+                s["joint_vel"],
+                prev_action,
+            ],
+            dim=-1,
+        )
     if layout.observation_mode == "compact_motion":
         if leg_ids is None or len(leg_ids) != 12:
             raise ValueError("compact_motion history requires exactly 12 leg_ids")
@@ -580,6 +762,56 @@ def sanitize_state(
 ) -> torch.Tensor:
     """Keep imagined states finite and inside broad physical bounds."""
     s = layout.split(state)
+    if layout.is_official_gencoord:
+        root_pos = torch.nan_to_num(
+            state[..., layout.root_pos],
+            nan=0.0,
+            posinf=1.0e4,
+            neginf=-1.0e4,
+        ).clamp(-1.0e4, 1.0e4)
+        root_quat = torch.nan_to_num(
+            state[..., layout.root_quat], nan=0.0
+        )
+        quat_norm = root_quat.norm(dim=-1, keepdim=True)
+        fallback_quat = torch.zeros_like(root_quat)
+        fallback_quat[..., 0] = 1.0
+        root_quat = torch.where(
+            quat_norm > 1e-3,
+            root_quat / quat_norm.clamp_min(1e-6),
+            fallback_quat,
+        )
+        gravity = torch.nan_to_num(s["gravity"], nan=0.0)
+        gravity_norm = gravity.norm(dim=-1, keepdim=True)
+        fallback_gravity = torch.zeros_like(gravity)
+        fallback_gravity[..., 2] = -1.0
+        gravity = torch.where(
+            gravity_norm > 1e-3,
+            gravity / gravity_norm.clamp_min(1e-6),
+            fallback_gravity,
+        )
+        lin_vel = torch.nan_to_num(
+            s["lin_vel"], nan=0.0, posinf=20.0, neginf=-20.0
+        ).clamp(-20.0, 20.0)
+        ang_vel = torch.nan_to_num(
+            s["ang_vel"], nan=0.0, posinf=20.0, neginf=-20.0
+        ).clamp(-20.0, 20.0)
+        joint_pos = torch.nan_to_num(s["joint_pos"], nan=0.0).clamp(
+            -10.0, 10.0
+        )
+        if joint_limits is not None:
+            lo = joint_limits[..., 0]
+            hi = joint_limits[..., 1]
+            joint_pos = torch.maximum(torch.minimum(joint_pos, hi), lo)
+        joint_vel = torch.nan_to_num(
+            s["joint_vel"], nan=0.0, posinf=100.0, neginf=-100.0
+        ).clamp(-100.0, 100.0)
+        # Preserve the duplicated z consistency between root_pos and rep_state.
+        z = root_pos[..., 2:3]
+        rep = torch.cat(
+            [z, gravity, lin_vel, ang_vel, joint_pos, joint_vel],
+            dim=-1,
+        )
+        return torch.cat([root_pos, root_quat, rep], dim=-1)
     lin_vel = torch.nan_to_num(s["lin_vel"], nan=0.0, posinf=20.0, neginf=-20.0).clamp(-20.0, 20.0)
     ang_vel = torch.nan_to_num(s["ang_vel"], nan=0.0, posinf=20.0, neginf=-20.0).clamp(-20.0, 20.0)
     gravity = torch.nan_to_num(s["gravity"], nan=0.0)
@@ -615,8 +847,11 @@ def sanitize_state(
 __all__ = [
     "add_compact_current_proprio_noise",
     "add_compact_history_proprio_noise",
+    "add_official_proprio_noise",
     "ContextLayout",
+    "OFFICIAL_PROPRIO_NOISE_HALF_WIDTHS",
     "StateLayout",
+    "WM_REPRESENTATION_MODES",
     "command_goal_trajectory",
     "goal_dim_for_mode",
     "goal_trajectory",
@@ -628,5 +863,6 @@ __all__ = [
     "sanitize_state",
     "compact_current_noise_bounds",
     "compact_history_noise_bounds",
+    "official_proprio_noise_bounds",
     "waypoint_goal_trajectory",
 ]

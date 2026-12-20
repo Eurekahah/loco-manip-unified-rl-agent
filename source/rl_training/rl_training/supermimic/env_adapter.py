@@ -12,7 +12,14 @@ from typing import Any
 
 import torch
 
-from .state import ContextLayout, StateLayout, history_step_from_state, policy_obs_from_state
+from .gencoord import quat_apply_inverse
+from .state import (
+    ContextLayout,
+    StateLayout,
+    add_official_proprio_noise,
+    history_step_from_state,
+    policy_obs_from_state,
+)
 
 
 def _obs_get(obs: Any, key: str) -> torch.Tensor | None:
@@ -101,6 +108,12 @@ class AS2WPiperXAdapter:
         self.prev_action = torch.zeros(self.num_envs, state_layout.num_actions, device=self.device)
         self._fallback_history: torch.Tensor | None = None
         self._clean_history: torch.Tensor | None = None
+        self._official_history: torch.Tensor | None = None
+        self._official_proprio_noise = False
+
+    def set_proprio_noise(self, enabled: bool) -> None:
+        """Enable official uniform proprio noise for training rollouts."""
+        self._official_proprio_noise = bool(enabled)
 
     def reset(self) -> Any:
         result = self.env.reset()
@@ -108,6 +121,24 @@ class AS2WPiperXAdapter:
         self.prev_action.zero_()
         self._fallback_history = None
         self._clean_history = None
+        self._official_history = None
+        if self.state_layout.is_official_gencoord:
+            sensor = history_step_from_state(
+                self.state(),
+                self.prev_action,
+                self.state_layout,
+                self.wheel_joint_ids,
+                self.leg_joint_ids,
+            )
+            if self._official_proprio_noise:
+                sensor = add_official_proprio_noise(
+                    sensor,
+                    self.state_layout.num_joints,
+                    self.state_layout.num_actions,
+                )
+            self._official_history = sensor.unsqueeze(1).expand(
+                -1, self.history_length, -1
+            ).clone()
         return obs
 
     def step(
@@ -126,10 +157,14 @@ class AS2WPiperXAdapter:
 
         self.prev_action = clean_action.detach().clone()
         self.prev_action[done.bool()] = 0.0
+        if self.state_layout.is_official_gencoord:
+            self._advance_official_history(done.bool())
         self._advance_clean_history(obs, clean_action, done.bool())
         return obs, reward, done.bool(), info
 
     def state(self) -> torch.Tensor:
+        if self.state_layout.is_official_gencoord:
+            return self._official_gencoord_state()
         data = self.robot.data
         joint_pos = data.joint_pos[:, self.joint_ids] - data.default_joint_pos[:, self.joint_ids]
         joint_pos = joint_pos.clone()
@@ -140,28 +175,11 @@ class AS2WPiperXAdapter:
             body_height = data.root_pos_w[:, 2] - wheel_z + self.wheel_radius
         else:
             body_height = data.root_pos_w[:, 2]
-        reward_aux = None
-        if self.state_layout.reward_aux_dim > 0:
-            if self._contact_sensor is None or self._wheel_contact_ids is None:
-                raise RuntimeError(
-                    "PPO-aligned reward requires the 'contact_forces' sensor"
-                )
-            leg_torque = data.applied_torque[:, self.leg_joint_ids]
-            forces = self._contact_sensor.data.net_forces_w.norm(dim=-1)
-            wheel_force = forces[:, self._wheel_contact_ids]
-            nonwheel_count = (
-                (forces[:, self._nonwheel_contact_ids] > 1.0).sum(dim=-1, keepdim=True)
-                if self._nonwheel_contact_ids
-                else torch.zeros(self.num_envs, 1, device=self.device)
-            )
-            base_count = (
-                (forces[:, self._base_contact_ids] > 1.0).sum(dim=-1, keepdim=True)
-                if self._base_contact_ids
-                else torch.zeros(self.num_envs, 1, device=self.device)
-            )
-            reward_aux = torch.cat(
-                [leg_torque, wheel_force, nonwheel_count, base_count], dim=-1
-            )
+        reward_aux = (
+            self.real_reward_aux()
+            if self.state_layout.reward_aux_dim > 0
+            else None
+        )
         return self.state_layout.pack(
             data.root_lin_vel_b,
             data.root_ang_vel_b,
@@ -170,6 +188,71 @@ class AS2WPiperXAdapter:
             joint_vel,
             body_height.unsqueeze(-1),
             reward_aux=reward_aux,
+        )
+
+    def _official_gencoord_state(self) -> torch.Tensor:
+        """Return official GenCoord state stored as ``aux(7) + rep(58)``."""
+        data = self.robot.data
+        joint_ids = torch.as_tensor(
+            self.joint_ids, device=self.device, dtype=torch.long
+        )
+        joint_pos = (
+            data.joint_pos[:, joint_ids]
+            - data.default_joint_pos[:, joint_ids]
+        )
+        joint_pos[:, self.wheel_joint_ids] = 0.0
+        joint_vel = data.joint_vel[:, joint_ids]
+        env_origins = getattr(self.env.scene, "env_origins", None)
+        root_pos = data.root_pos_w
+        if env_origins is not None:
+            root_pos = root_pos - env_origins
+        root_quat = data.root_quat_w
+        root_lin_vel_w = data.root_lin_vel_w
+        root_ang_vel_w = data.root_ang_vel_w
+        world_down = torch.zeros_like(root_lin_vel_w)
+        world_down[..., 2] = -1.0
+        gravity_b = quat_apply_inverse(root_quat, world_down)
+        lin_vel_b = quat_apply_inverse(root_quat, root_lin_vel_w)
+        ang_vel_b = quat_apply_inverse(root_quat, root_ang_vel_w)
+        z = root_pos[..., 2:3]
+        rep_state = torch.cat(
+            [
+                z,
+                gravity_b,
+                lin_vel_b,
+                ang_vel_b,
+                joint_pos,
+                joint_vel,
+            ],
+            dim=-1,
+        )
+        return torch.cat([root_pos, root_quat, rep_state], dim=-1)
+
+    def real_reward_aux(self) -> torch.Tensor:
+        """Read the 18 real torque/contact diagnostics independent of WM state."""
+        if self._contact_sensor is None or self._wheel_contact_ids is None:
+            raise RuntimeError(
+                "Reward auxiliary diagnostics require the 'contact_forces' sensor"
+            )
+        data = self.robot.data
+        leg_torque = data.applied_torque[:, self.leg_joint_ids]
+        forces = self._contact_sensor.data.net_forces_w.norm(dim=-1)
+        wheel_force = forces[:, self._wheel_contact_ids]
+        nonwheel_count = (
+            (forces[:, self._nonwheel_contact_ids] > 1.0)
+            .sum(dim=-1, keepdim=True)
+            if self._nonwheel_contact_ids
+            else torch.zeros(self.num_envs, 1, device=self.device)
+        )
+        base_count = (
+            (forces[:, self._base_contact_ids] > 1.0)
+            .sum(dim=-1, keepdim=True)
+            if self._base_contact_ids
+            else torch.zeros(self.num_envs, 1, device=self.device)
+        )
+        return torch.cat(
+            [leg_torque, wheel_force, nonwheel_count, base_count],
+            dim=-1,
         )
 
     def context(self, obs: Any) -> torch.Tensor:
@@ -182,6 +265,13 @@ class AS2WPiperXAdapter:
         return torch.cat([command, body_pose, ee_goal, privileged], dim=-1)
 
     def policy_obs(self, obs: Any) -> torch.Tensor:
+        if self.state_layout.is_official_gencoord:
+            history = self.history(obs)
+            return history.reshape(
+                self.num_envs,
+                self.history_length,
+                self.state_layout.history_step_dim,
+            )[:, -1]
         if self.state_layout.observation_mode == "compact_motion":
             return policy_obs_from_state(
                 self.state(),
@@ -209,6 +299,25 @@ class AS2WPiperXAdapter:
         )
 
     def history(self, obs: Any) -> torch.Tensor:
+        if self.state_layout.is_official_gencoord:
+            if self._official_history is None:
+                sensor = history_step_from_state(
+                    self.state(),
+                    self.prev_action,
+                    self.state_layout,
+                    self.wheel_joint_ids,
+                    self.leg_joint_ids,
+                )
+                if self._official_proprio_noise:
+                    sensor = add_official_proprio_noise(
+                        sensor,
+                        self.state_layout.num_joints,
+                        self.state_layout.num_actions,
+                    )
+                self._official_history = sensor.unsqueeze(1).expand(
+                    -1, self.history_length, -1
+                ).clone()
+            return self._official_history.flatten(1)
         if self.state_layout.observation_mode == "compact_motion":
             context = self.context(obs)
             step = history_step_from_state(
@@ -261,6 +370,8 @@ class AS2WPiperXAdapter:
     def _advance_clean_history(
         self, obs: Any, clean_action: torch.Tensor, done: torch.Tensor
     ) -> None:
+        if self.state_layout.is_official_gencoord:
+            return
         if self.state_layout.observation_mode == "compact_motion":
             return
         history = _obs_get(obs, "history")
@@ -278,6 +389,36 @@ class AS2WPiperXAdapter:
         shifted = torch.cat([self._clean_history[:, 1:], latest.unsqueeze(1)], dim=1)
         reset_hist = latest.unsqueeze(1).expand(-1, 10, -1)
         self._clean_history = torch.where(done[:, None, None], reset_hist, shifted)
+
+    def _advance_official_history(self, done: torch.Tensor) -> None:
+        sensor = history_step_from_state(
+            self.state(),
+            self.prev_action,
+            self.state_layout,
+            self.wheel_joint_ids,
+            self.leg_joint_ids,
+        )
+        if self._official_proprio_noise:
+            sensor = add_official_proprio_noise(
+                sensor,
+                self.state_layout.num_joints,
+                self.state_layout.num_actions,
+            )
+        if self._official_history is None:
+            self._official_history = sensor.unsqueeze(1).expand(
+                -1, self.history_length, -1
+            ).clone()
+            return
+        shifted = torch.cat(
+            [self._official_history[:, 1:], sensor.unsqueeze(1)],
+            dim=1,
+        )
+        reset_hist = sensor.unsqueeze(1).expand(
+            -1, self.history_length, -1
+        )
+        self._official_history = torch.where(
+            done[:, None, None], reset_hist, shifted
+        )
 
     def _command(self, name: str, dim: int) -> torch.Tensor:
         try:

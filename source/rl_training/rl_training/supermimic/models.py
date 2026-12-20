@@ -13,6 +13,8 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from .gencoord import apply_gencoord_prediction
+
 
 def joint_limit_action_bounds(
     joint_limits: torch.Tensor,
@@ -182,6 +184,49 @@ class RunningNorm(nn.Module):
         return torch.sqrt(self.var + self.eps**2)
 
 
+class OfficialEmpiricalNorm(nn.Module):
+    """Empirical normalizer matching official rsl_rl semantics.
+
+    Official SuperMimic uses ``(x - mean) / (std + eps)`` and updates a
+    population variance with a running count.  The legacy ``RunningNorm`` is
+    retained unchanged for compatibility with W1-W13 checkpoints.
+    """
+
+    def __init__(self, dim: int, eps: float = 1e-2):
+        super().__init__()
+        self.eps = float(eps)
+        self.register_buffer("_mean", torch.zeros(1, dim))
+        self.register_buffer("_var", torch.ones(1, dim))
+        self.register_buffer("_std", torch.ones(1, dim))
+        self.register_buffer("count", torch.tensor(0, dtype=torch.long))
+
+    @torch.no_grad()
+    def update(self, x: torch.Tensor) -> None:
+        x = x.reshape(-1, x.shape[-1]).float()
+        count_x = x.shape[0]
+        if count_x == 0:
+            return
+        count_total = self.count + count_x
+        rate = count_x / count_total
+        var_x = torch.var(x, dim=0, unbiased=False, keepdim=True)
+        mean_x = torch.mean(x, dim=0, keepdim=True)
+        delta_mean = mean_x - self._mean
+        self._mean.add_(rate * delta_mean)
+        self._var.add_(
+            rate
+            * (
+                var_x
+                - self._var
+                + delta_mean * (mean_x - self._mean)
+            )
+        )
+        self._std.copy_(torch.sqrt(self._var.clamp_min(0.0)))
+        self.count.add_(count_x)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (x - self._mean) / (self._std + self.eps)
+
+
 class WorldModel(nn.Module):
     """Differentiable dynamics with optional semi-implicit position integration.
 
@@ -208,25 +253,83 @@ class WorldModel(nn.Module):
         prediction_mode: str = "full",
         leg_joint_ids: list[int] | None = None,
         wheel_joint_ids: list[int] | None = None,
+        input_mode: str = "legacy_context_67",
+        representation_mode: str = "compact_velocity22",
+        substep_coeff: float = 0.625,
     ):
         super().__init__()
         self.state_dim = state_dim
         self.action_dim = action_dim
         self.context_dim = context_dim
+        self.representation_mode = str(representation_mode)
+        if self.representation_mode not in {
+            "compact_velocity22",
+            "official_gencoord",
+        }:
+            raise ValueError(
+                f"unknown WM representation_mode={self.representation_mode!r}"
+            )
+        self.official_gencoord = (
+            self.representation_mode == "official_gencoord"
+        )
+        self.input_mode = str(input_mode)
+        if self.input_mode not in {
+            "legacy_context_67",
+            "official_dynamics_54",
+        }:
+            raise ValueError(
+                f"unknown WM input_mode={self.input_mode!r}; expected "
+                "'legacy_context_67' or 'official_dynamics_54'"
+            )
+        if self.official_gencoord and self.input_mode != "official_dynamics_54":
+            raise ValueError(
+                "official_gencoord requires official_dynamics_54 input"
+            )
+        self.uses_prev_action = self.input_mode == "legacy_context_67"
         self.structured = bool(structured)
         self.prediction_mode = str(prediction_mode)
         self.step_dt = float(step_dt)
+        self.substep_coeff = float(substep_coeff)
         self.reward_aux_dim = int(reward_aux_dim)
-        if self.prediction_mode not in {"full", "velocity22"}:
+        if self.official_gencoord:
+            if self.prediction_mode != "gencoord":
+                raise ValueError(
+                    "official_gencoord requires prediction_mode='gencoord'"
+                )
+            if self.reward_aux_dim != 0:
+                raise ValueError(
+                    "official_gencoord requires reward_aux_dim=0"
+                )
+        elif self.prediction_mode == "gencoord":
+            raise ValueError(
+                "gencoord prediction requires representation_mode="
+                "'official_gencoord'"
+            )
+        if self.prediction_mode not in {
+            "full",
+            "velocity22",
+            "core22_noaux",
+            "gencoord",
+        }:
             raise ValueError(
                 f"unknown WM prediction_mode={self.prediction_mode!r}; "
-                "expected 'full' or 'velocity22'"
+                "expected 'full', 'velocity22', 'core22_noaux', or 'gencoord'"
             )
-        if self.prediction_mode == "velocity22" and not self.structured:
-            raise ValueError("velocity22 prediction requires structured=True")
-        self.state_norm = RunningNorm(state_dim)
-        self.action_norm = RunningNorm(action_dim)
-        self.context_norm = RunningNorm(context_dim)
+        velocity_mode = self.prediction_mode in {
+            "velocity22",
+            "core22_noaux",
+        }
+        if velocity_mode and not self.structured:
+            raise ValueError(
+                f"{self.prediction_mode} prediction requires structured=True"
+            )
+        if self.prediction_mode == "core22_noaux" and self.reward_aux_dim != 0:
+            raise ValueError("core22_noaux requires reward_aux_dim=0")
+        if self.input_mode == "official_dynamics_54" and self.reward_aux_dim != 0:
+            raise ValueError(
+                "official_dynamics_54 requires physical-only state "
+                "(reward_aux_dim=0)"
+            )
         self.register_buffer(
             "action_scale",
             torch.ones(action_dim) if action_scale is None else action_scale.clone(),
@@ -236,16 +339,49 @@ class WorldModel(nn.Module):
             torch.zeros(action_dim) if action_offset is None else action_offset.clone(),
         )
         if joint_pos_mask is None:
-            joint_pos_mask = torch.ones(max(state_dim - 10, 0) // 2)
+            if self.official_gencoord:
+                joint_pos_mask = torch.ones(max(state_dim - 17, 0) // 2)
+            else:
+                joint_pos_mask = torch.ones(max(state_dim - 10, 0) // 2)
         self.register_buffer(
             "joint_pos_mask",
             joint_pos_mask.float().reshape(-1).clone(),
             persistent=False,
         )
         self.num_joints = int(self.joint_pos_mask.numel())
-        if self.prediction_mode == "velocity22":
-            if reward_aux_dim != 18:
-                raise ValueError("velocity22 prediction requires reward_aux_dim=18")
+        if self.official_gencoord:
+            self.rep_state_dim = 10 + 2 * self.num_joints
+            self.core_prediction_dim = 6 + self.num_joints
+            self.aux_prediction_dim = 0
+            self.register_buffer(
+                "leg_joint_ids",
+                torch.as_tensor(
+                    leg_joint_ids or [],
+                    dtype=torch.long,
+                ),
+                persistent=False,
+            )
+            self.register_buffer(
+                "wheel_joint_ids",
+                torch.as_tensor(
+                    wheel_joint_ids or [],
+                    dtype=torch.long,
+                ),
+                persistent=False,
+            )
+            self.state_norm = OfficialEmpiricalNorm(self.rep_state_dim)
+            self.action_norm = OfficialEmpiricalNorm(action_dim)
+            self.context_norm = None
+            self.target_norm = None
+            self.wm_input_dim = (
+                self.rep_state_dim + action_dim + context_dim
+            )
+        elif velocity_mode:
+            if reward_aux_dim not in {0, 18}:
+                raise ValueError(
+                    "velocity22 prediction requires reward_aux_dim=0 or 18, "
+                    f"got {reward_aux_dim}"
+                )
             if leg_joint_ids is None or len(leg_joint_ids) != 12:
                 raise ValueError("velocity22 prediction requires exactly 12 leg_joint_ids")
             if wheel_joint_ids is None or len(wheel_joint_ids) != 4:
@@ -261,8 +397,15 @@ class WorldModel(nn.Module):
                 persistent=False,
             )
             self.core_prediction_dim = 22
-            self.aux_prediction_dim = 18
+            self.aux_prediction_dim = reward_aux_dim
+            self.state_norm = RunningNorm(state_dim)
+            self.action_norm = RunningNorm(action_dim)
+            self.context_norm = RunningNorm(context_dim)
+            self.target_norm = RunningNorm(22 + reward_aux_dim, eps=1e-4)
         else:
+            self.state_norm = RunningNorm(state_dim)
+            self.action_norm = RunningNorm(action_dim)
+            self.context_norm = RunningNorm(context_dim)
             self.register_buffer(
                 "leg_joint_ids",
                 torch.arange(self.num_joints, dtype=torch.long),
@@ -275,19 +418,26 @@ class WorldModel(nn.Module):
             )
             self.core_prediction_dim = state_dim
             self.aux_prediction_dim = 0
+            self.target_norm = RunningNorm(state_dim, eps=1e-4)
         self.prediction_dim = (
             self.core_prediction_dim + self.aux_prediction_dim
         )
-        self.target_norm = RunningNorm(self.prediction_dim, eps=1e-4)
         act = nn.GELU if activation.lower() == "gelu" else nn.SiLU
+        if not self.official_gencoord:
+            self.wm_input_dim = (
+                state_dim
+                + (2 * action_dim if self.uses_prev_action else action_dim)
+                + context_dim
+            )
         self.net = normed_mlp(
-            state_dim + 2 * action_dim + context_dim,
+            self.wm_input_dim,
             hidden,
             self.prediction_dim,
             act=act,
         )
-        nn.init.zeros_(self.net[-1].weight)
-        nn.init.zeros_(self.net[-1].bias)
+        if not self.official_gencoord:
+            nn.init.zeros_(self.net[-1].weight)
+            nn.init.zeros_(self.net[-1].bias)
 
     def _split_state(self, state: torch.Tensor) -> tuple[torch.Tensor, ...]:
         num_joints = self.joint_pos_mask.numel()
@@ -348,7 +498,7 @@ class WorldModel(nn.Module):
         In velocity22 mode this is ``[Δv, Δω, Δleg_v, Δwheel_v, aux]``.
         In the legacy full mode it is the full structured residual.
         """
-        if self.prediction_mode == "velocity22":
+        if self.prediction_mode in {"velocity22", "core22_noaux"}:
             return self.target_prediction(state, next_state)
         if not self.structured:
             return next_state - state
@@ -389,6 +539,8 @@ class WorldModel(nn.Module):
         """Return the direct network target for the configured WM mode."""
         if self.prediction_mode == "full":
             return self._target_delta(state, next_state)
+        if self.reward_aux_dim == 0:
+            return self.target_core_delta(state, next_state)
         aux = next_state[
             ...,
             10 + 2 * self.num_joints : 10 + 2 * self.num_joints
@@ -401,11 +553,23 @@ class WorldModel(nn.Module):
 
     def split_prediction(self, prediction: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Split the network output into core dynamics and auxiliary slices."""
-        if self.prediction_mode == "full":
+        if self.prediction_mode == "full" or self.official_gencoord:
             return prediction, prediction.new_empty((*prediction.shape[:-1], 0))
         return (
             prediction[..., : self.core_prediction_dim],
             prediction[..., self.core_prediction_dim :],
+        )
+
+    def _gencoord_model_state(self, state: torch.Tensor) -> torch.Tensor:
+        rep_state = state[..., 7 : 7 + self.rep_state_dim]
+        joint_end = 10 + self.num_joints
+        return torch.cat(
+            [
+                rep_state[..., :10],
+                rep_state[..., 10:joint_end] * self.joint_pos_mask,
+                rep_state[..., joint_end:],
+            ],
+            dim=-1,
         )
 
     def predict_delta(
@@ -413,17 +577,58 @@ class WorldModel(nn.Module):
         state: torch.Tensor,
         action: torch.Tensor,
         context: torch.Tensor,
-        prev_action: torch.Tensor,
+        prev_action: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x = torch.cat(
-            [
-                self.state_norm(state),
-                self.action_norm(self.proc(action)),
-                self.context_norm(context),
-                self.action_norm(self.proc(prev_action)),
-            ],
-            dim=-1,
-        )
+        if context.shape[-1] != self.context_dim:
+            raise ValueError(
+                f"WM context width mismatch: got {context.shape[-1]}, "
+                f"expected {self.context_dim}"
+            )
+        if self.official_gencoord:
+            if state.shape[-1] != self.state_dim:
+                raise ValueError(
+                    f"GenCoord state width mismatch: got {state.shape[-1]}, "
+                    f"expected {self.state_dim}"
+                )
+            rep_state = self._gencoord_model_state(state)
+            x = torch.cat(
+                [
+                    self.state_norm(rep_state),
+                    self.action_norm(self.proc(action)),
+                    context,
+                ],
+                dim=-1,
+            )
+            if x.shape[-1] != self.wm_input_dim:
+                raise ValueError(
+                    f"WM input width mismatch: got {x.shape[-1]}, "
+                    f"expected {self.wm_input_dim}"
+                )
+            # Official Dynamics has no target normalizer: the network directly
+            # predicts [dv_b, dw_b, dvj].
+            with torch.autocast(
+                "cuda",
+                dtype=torch.bfloat16,
+                enabled=x.is_cuda,
+            ):
+                return self.net(x).float()
+        inputs = [
+            self.state_norm(state),
+            self.action_norm(self.proc(action)),
+            self.context_norm(context),
+        ]
+        if self.uses_prev_action:
+            if prev_action is None:
+                raise ValueError(
+                    "legacy_context_67 world model requires prev_action"
+                )
+            inputs.append(self.action_norm(self.proc(prev_action)))
+        x = torch.cat(inputs, dim=-1)
+        if x.shape[-1] != self.wm_input_dim:
+            raise ValueError(
+                f"WM input width mismatch: got {x.shape[-1]}, "
+                f"expected {self.wm_input_dim}"
+            )
         delta = self.net(x) * self.target_norm.std() + self.target_norm.mean
         return delta
 
@@ -432,17 +637,29 @@ class WorldModel(nn.Module):
         state: torch.Tensor,
         action: torch.Tensor,
         context: torch.Tensor,
-        prev_action: torch.Tensor,
+        prev_action: torch.Tensor | None = None,
         *,
         return_prediction: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         delta = self.predict_delta(state, action, context, prev_action)
+        if self.official_gencoord:
+            next_state = apply_gencoord_prediction(
+                state,
+                delta,
+                self.num_joints,
+                self.step_dt,
+                self.substep_coeff,
+                self.joint_pos_mask,
+            )
+            if return_prediction:
+                return next_state, delta
+            return next_state
         if not self.structured:
             next_state = state + delta
             if return_prediction:
                 return next_state, delta
             return next_state
-        if self.prediction_mode == "velocity22":
+        if self.prediction_mode in {"velocity22", "core22_noaux"}:
             next_state = self._apply_velocity_prediction(state, delta)
             if return_prediction:
                 return next_state, delta
@@ -554,7 +771,7 @@ class WorldModel(nn.Module):
         state: torch.Tensor,
         action: torch.Tensor,
         context: torch.Tensor,
-        prev_action: torch.Tensor,
+        prev_action: torch.Tensor | None,
         next_state: torch.Tensor,
         mask: torch.Tensor | None = None,
     ) -> None:
@@ -565,8 +782,19 @@ class WorldModel(nn.Module):
             state = state.reshape(-1, state.shape[-1])[valid]
             action = action.reshape(-1, action.shape[-1])[valid]
             context = context.reshape(-1, context.shape[-1])[valid]
-            prev_action = prev_action.reshape(-1, prev_action.shape[-1])[valid]
+            if prev_action is not None:
+                prev_action = prev_action.reshape(
+                    -1, prev_action.shape[-1]
+                )[valid]
             next_state = next_state.reshape(-1, next_state.shape[-1])[valid]
+        if self.official_gencoord:
+            # Official Dynamics normalizes only the representation state and
+            # processed action. SimContext is already normalized by its known
+            # DR ranges, and there is no target normalizer.
+            rep_state = self._gencoord_model_state(state)
+            self.state_norm.update(rep_state)
+            self.action_norm.update(self.proc(action))
+            return
         self.state_norm.update(state)
         self.action_norm.update(self.proc(action))
         self.context_norm.update(context)
@@ -724,6 +952,7 @@ class Critic(nn.Module):
 __all__ = [
     "Critic",
     "HistoryActor",
+    "OfficialEmpiricalNorm",
     "RunningNorm",
     "WorldModel",
     "action_filter_alpha_vector",

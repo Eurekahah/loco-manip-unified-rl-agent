@@ -24,6 +24,10 @@ from supermimic.models import (  # noqa: E402
     joint_limit_action_bounds,
     smooth_clamp,
 )
+from supermimic.gencoord import (  # noqa: E402
+    apply_gencoord_prediction,
+    official_gencoord_loss,
+)
 from supermimic.rewards import (  # noqa: E402
     RewardWeights,
     analytic_leg_pd_torque,
@@ -50,6 +54,8 @@ from supermimic.trainer import (  # noqa: E402
 )
 from supermimic.state import (  # noqa: E402
     REWARD_AUX_DIM,
+    add_official_proprio_noise,
+    official_proprio_noise_bounds,
     ContextLayout,
     StateLayout,
     add_compact_current_proprio_noise,
@@ -1790,3 +1796,285 @@ def test_sanitize_state_removes_nan():
     assert torch.isfinite(clean).all()
     gravity = clean[:, layout.gravity]
     assert torch.allclose(gravity.norm(dim=-1), torch.ones(3), atol=1e-5)
+
+
+def test_physical_only_world_model_emits_only_core22():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        observation_mode="compact_motion",
+        reward_aux_dim=0,
+    )
+    model = WorldModel(
+        layout.state_dim,
+        NUM_ACTIONS,
+        54,
+        hidden=(16,),
+        structured=True,
+        joint_pos_mask=torch.ones(NUM_JOINTS),
+        reward_aux_dim=0,
+        prediction_mode="core22_noaux",
+        leg_joint_ids=LEGS,
+        wheel_joint_ids=WHEELS,
+        input_mode="official_dynamics_54",
+    )
+    state = torch.zeros(3, layout.state_dim)
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    action = torch.zeros(3, NUM_ACTIONS)
+    sim_context = torch.zeros(3, 54)
+
+    next_state, prediction = model(
+        state,
+        action,
+        sim_context,
+        return_prediction=True,
+    )
+    core, auxiliary = model.split_prediction(prediction)
+
+    assert layout.state_dim == 58
+    assert model.wm_input_dim == 128
+    assert model.uses_prev_action is False
+    assert next_state.shape == (3, 58)
+    assert prediction.shape == (3, 22)
+    assert core.shape == (3, 22)
+    assert auxiliary.shape == (3, 0)
+    assert model.aux_prediction_dim == 0
+
+
+def test_legacy_ppo19_reward_and_wm_shapes_are_unchanged():
+    layout = StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        observation_mode="compact_motion",
+        reward_aux_dim=REWARD_AUX_DIM,
+    )
+    context_layout = _context_layout()
+    model = WorldModel(
+        layout.state_dim,
+        NUM_ACTIONS,
+        context_layout.context_dim,
+        hidden=(16,),
+        structured=True,
+        joint_pos_mask=torch.ones(NUM_JOINTS),
+        reward_aux_dim=REWARD_AUX_DIM,
+        prediction_mode="velocity22",
+        leg_joint_ids=LEGS,
+        wheel_joint_ids=WHEELS,
+        input_mode="legacy_context_67",
+    )
+    state = torch.zeros(2, layout.state_dim)
+    state[:, layout.gravity] = torch.tensor([0.0, 0.0, -1.0])
+    action = torch.zeros(2, NUM_ACTIONS)
+    context = torch.zeros(2, context_layout.context_dim)
+    _, prediction = model(
+        state,
+        action,
+        context,
+        action,
+        return_prediction=True,
+    )
+    _, auxiliary = model.split_prediction(prediction)
+    components = velocity_reward_components(
+        state,
+        state,
+        action,
+        action,
+        context,
+        layout,
+        context_layout,
+        RewardWeights(),
+        ppo_aligned=True,
+        wheel_ids=WHEELS,
+        leg_ids=LEGS,
+        joint_limits=torch.tensor([[-0.5, 0.5]] * NUM_JOINTS),
+        include_body_pose_tracking=False,
+    )
+
+    assert layout.state_dim == 76
+    assert model.wm_input_dim == 175
+    assert model.uses_prev_action is True
+    assert prediction.shape[-1] == 40
+    assert auxiliary.shape[-1] == 18
+    assert len(components) == 19
+
+
+def _official_layout() -> StateLayout:
+    return StateLayout(
+        num_joints=NUM_JOINTS,
+        num_actions=NUM_ACTIONS,
+        observation_mode="compact_motion",
+        reward_aux_dim=0,
+        wm_representation_mode="official_gencoord",
+    )
+
+
+def _official_state(batch: int = 2) -> torch.Tensor:
+    state = torch.zeros(batch, 65)
+    state[:, 2] = 0.4466  # root z
+    state[:, 3] = 1.0  # quat w
+    state[:, 7] = 0.4466  # rep z
+    state[:, 10] = -1.0  # projected gravity z
+    return state
+
+
+def test_official_gencoord_state_layout_and_proprio():
+    layout = _official_layout()
+    context_layout = _context_layout()
+    state = _official_state(2)
+    state[:, layout.lin_vel] = torch.tensor([1.0, -0.2, 0.0])
+    state[:, layout.ang_vel] = torch.tensor([0.0, 0.0, 0.5])
+    state[:, layout.joint_pos] = 0.1
+    state[:, layout.joint_vel] = -0.2
+    prev_action = torch.arange(NUM_ACTIONS).float().expand(2, -1) * 0.01
+    obs = policy_obs_from_state(
+        state,
+        torch.zeros(2, context_layout.context_dim),
+        prev_action,
+        layout,
+        context_layout,
+        leg_ids=LEGS,
+    )
+
+    assert layout.state_dim == 65
+    assert layout.policy_obs_dim == 70
+    assert layout.history_step_dim == 70
+    assert layout.lin_vel == slice(11, 14)
+    assert layout.ang_vel == slice(14, 17)
+    assert layout.joint_pos == slice(17, 41)
+    assert layout.joint_vel == slice(41, 65)
+    assert obs.shape == (2, 70)
+    assert torch.equal(obs[:, :3], state[:, layout.gravity])
+    assert torch.equal(obs[:, 3:6], state[:, layout.ang_vel])
+    assert torch.equal(obs[:, 6:30], state[:, layout.joint_pos])
+    assert torch.equal(obs[:, 30:54], state[:, layout.joint_vel])
+    assert torch.equal(obs[:, 54:70], prev_action)
+
+
+def test_official_gencoord_integration_matches_semi_implicit_rules():
+    layout = _official_layout()
+    state = _official_state(1)
+    state[:, layout.lin_vel] = torch.tensor([0.0, 0.0, 0.2])
+    state[:, layout.joint_vel][:, 0] = 0.6
+    next_state = apply_gencoord_prediction(
+        state,
+        torch.zeros(1, 6 + NUM_JOINTS),
+        NUM_JOINTS,
+        dt=0.02,
+        substep_coeff=0.625,
+    )
+
+    assert torch.allclose(
+        next_state[:, layout.joint_pos][:, 0],
+        torch.tensor([0.012]),
+        atol=1e-6,
+    )
+    assert torch.allclose(next_state[:, 2], torch.tensor([0.4506]), atol=1e-6)
+    assert torch.allclose(next_state[:, 7], torch.tensor([0.4506]), atol=1e-6)
+    assert torch.allclose(
+        next_state[:, 3:7],
+        torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+        atol=1e-6,
+    )
+    assert torch.allclose(
+        next_state[:, layout.gravity],
+        torch.tensor([[0.0, 0.0, -1.0]]),
+        atol=1e-6,
+    )
+
+
+def test_official_gencoord_world_model_has_official_shapes():
+    layout = _official_layout()
+    model = WorldModel(
+        layout.state_dim,
+        NUM_ACTIONS,
+        54,
+        hidden=(16, 16),
+        structured=True,
+        joint_pos_mask=torch.ones(NUM_JOINTS),
+        reward_aux_dim=0,
+        prediction_mode="gencoord",
+        leg_joint_ids=LEGS,
+        wheel_joint_ids=WHEELS,
+        input_mode="official_dynamics_54",
+        representation_mode="official_gencoord",
+    )
+    state = _official_state(3)
+    action = torch.zeros(3, NUM_ACTIONS)
+    sim_context = torch.zeros(3, 54)
+    prev_a = torch.randn_like(action)
+    prev_b = torch.randn_like(action)
+
+    with torch.no_grad():
+        next_a, prediction = model(
+            state,
+            action,
+            sim_context,
+            prev_a,
+            return_prediction=True,
+        )
+        next_b = model(state, action, sim_context, prev_b)
+
+    assert torch.equal(next_a, next_b)
+    assert next_a.shape == (3, 65)
+    assert prediction.shape == (3, 6 + NUM_JOINTS)
+    assert model.rep_state_dim == 58
+    assert model.wm_input_dim == 128
+    assert model.net[0].in_features == 128
+    assert model.context_norm is None
+    assert model.target_norm is None
+    assert model.uses_prev_action is False
+
+
+def test_official_gencoord_loss_is_zero_for_identical_rollouts():
+    state = _official_state(2)
+    rollout = state.unsqueeze(1).expand(2, 3, -1)
+    loss, groups = official_gencoord_loss(
+        rollout,
+        rollout,
+        NUM_JOINTS,
+        mask=torch.ones(2, 3),
+    )
+    assert loss.item() == 0.0
+    assert set(groups) == {
+        "root_pos",
+        "root_ori",
+        "joint_pos",
+        "joint_vel",
+    }
+
+
+def test_official_proprio_noise_bounds_match_raw_official_layout():
+    bounds = official_proprio_noise_bounds(NUM_JOINTS, NUM_ACTIONS)
+    assert bounds.shape == (70,)
+    assert torch.allclose(bounds[:3], torch.full((3,), 0.05))
+    assert torch.allclose(bounds[3:6], torch.full((3,), 0.20))
+    assert torch.allclose(bounds[6:30], torch.full((24,), 0.01))
+    assert torch.allclose(bounds[30:54], torch.full((24,), 0.50))
+    assert torch.count_nonzero(bounds[54:70]) == 0
+    noisy = add_official_proprio_noise(
+        torch.zeros(32, 70),
+        NUM_JOINTS,
+        NUM_ACTIONS,
+    )
+    assert torch.all(noisy[:, 54:70] == 0.0)
+
+
+def test_gencoord_masks_continuous_wheel_positions_but_keeps_velocity():
+    layout = _official_layout()
+    state = _official_state(2)
+    wheel = WHEELS[0]
+    state[:, layout.joint_pos][:, wheel] = 100.0
+    state[:, layout.joint_vel][:, wheel] = 5.0
+    mask = torch.ones(NUM_JOINTS)
+    mask[WHEELS] = 0.0
+    next_state = apply_gencoord_prediction(
+        state, torch.zeros(2, 6 + NUM_JOINTS), NUM_JOINTS,
+        dt=0.02, joint_position_mask=mask,
+    )
+    assert torch.count_nonzero(next_state[:, layout.joint_pos][:, WHEELS]) == 0
+    assert torch.equal(next_state[:, layout.joint_vel], state[:, layout.joint_vel])
+    loss, _ = official_gencoord_loss(
+        next_state[:, None], state[:, None], NUM_JOINTS,
+        joint_position_mask=mask,
+    )
+    assert loss.item() == 0.0
