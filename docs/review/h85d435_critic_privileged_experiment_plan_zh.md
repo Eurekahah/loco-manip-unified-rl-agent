@@ -192,3 +192,44 @@ Arm B 的 critic 输入维度增加，但不能随机重置整个 critic：
 - 不改变楼梯 vx 0.2-0.4 m/s；
 - 不恢复 boxes；
 - 不在同一轮同时修改奖励、历史窗口、学习率和噪声上限。
+
+
+## 2026-12-17 RewardFix 与 CriticPriv 启动记录
+
+任务前缀为 `History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Hybrid-Stairs-`，后缀分别为 `RewardFix-v0`、`RewardFix-CriticPriv-v0` 和 `RewardFix-CriticPriv-play-v0`。
+远程必须使用当前工作树的 source/rl_training 和 rsl_rl 作为 PYTHONPATH。训练使用 train.py --headless --task <完整任务名> --seed 42 --num_envs 4096 --resume --reset_iteration --checkpoint <基线绝对路径> --max_iterations 2000 --run_name h85A_4096（B 使用 h85B_4096）。
+两个任务均使用全新优化器。首轮前 actor 逐元素一致，critic 用双精度容差 1e-10 比较，输入分别为 140 和 336。64 环境各运行 15 轮，最后 10 轮中位数 1.215 和 1.330 秒，增加 9.5%。保留 17×11 扫描。
+
+### 12 月 17 日双机运行更新
+
+17:41 起两臂在独立 RTX 3090 上并行，635 的串行队列已取消，A 进程继续运行。
+
+| 组别 | SSH 端口 | /root/autodl-tmp 下的目录 | 日志 |
+| --- | --- | --- | --- |
+| RewardFix | 635 | loco-manip-h85d435-retrain-v2 | /tmp/h85A4096.log |
+| CriticPriv | 381 | loco-manip-h85d435-critic381 | /tmp/h85B4096.log |
+
+381 复用本机 retrain-v2 的机器人资产，训练代码和 H85D435 资产共 455 个文件与 635 哈希一致，基线权重另行校验一致。两机使用各自目录设置 PYTHONPATH。381 重新通过命令采样和 16 环境两轮测试。开销对比优先使用 635 同机短测，双机步时也受主机负载影响。
+
+## 2026-12-17 双机完训与标准楼梯判定
+
+两臂均完成 2000 轮，最终权重为 model_1999.pt。下表路径相对于各机 logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_hybrid/。按标准上楼梯终止数最少、爬升最高、位移最大的顺序筛选。
+
+| 组别 | 最佳诊断权重 | 标准 up-mid 水平位移 / 爬升 (m) | 末 100 轮平均 value loss | 末 100 轮平均秒数 |
+| --- | --- | --- | --- | --- |
+| A | 2026-12-17_17-29-11_h85A_4096/model_1999.pt | 0.771 / +0.086 | 0.01702 | 3.926 |
+| B | 2026-12-17_17-41-08_h85B_4096/model_1000.pt | 0.824 / +0.087 | 0.00984 | 4.069 |
+
+两组标准上楼梯均零终止，但距离与爬升均未达标。维持默认部署模型，结束本轮训练。B 末段价值损失低约 42%，同机短测开销约 9.5%，保留为训练选项，actor 保持盲策略。单种子下两组最佳爬升相差不足 1 mm，无法据此认定跨阶能力改善。下一轮只调整训练上楼梯的 riser 高度范围以匹配标准任务。详见 docs/review/h85d435_hybrid_stairs_eval_zh.md。
+
+## 2026-12-17 21:44 从零初始化对照
+
+继续使用双机 RewardFix 和 RewardFix-CriticPriv，分别指定 --run_name scratch17A 和 --run_name scratch17B。两组 train.py 均使用 --hybrid_scratch --seed 42 --num_envs 4096 --max_iterations 6000 --headless，不加载任何权重或优化器。初始化共享参数哈希相同，B 的 196 个额外输入权重列为零。噪声标准差 0.15，初始地形等级统一为 0，扰动从 0.20 起步。按原 20 列比例分配地形，所有类别共同更新同一策略，各环境独立升降级。相对续训同时改变起点、噪声、课程及训练预算，不能单独归因于其中一项。
+
+日志位于各机 /tmp/scratch17A.log 和 /tmp/scratch17B.log。计划评测 1500、3000、4500、5999，使用 Hybrid pyramid_stairs_inv、标准 up-mid 和 down-mid，并复核正对首阶及非楼梯八档结果。
+
+## 2026-12-18 从零训练验收
+
+**停止本轮训练，维持原部署候选。** 两臂各 6000 轮，上楼课程平均等级在每轮日志中均为 0。四档标准上楼共 128 次环境测试，无一次爬升达到 5 cm。上轮续训最佳 A、B 的平均爬升为 8.6 和 8.7 cm，本次从零训练均未复现。B 的末段价值损失略高，未显示额外 critic 观测能突破首阶。保留实现供研究，不作为默认配置。
+
+635 的 A 与 381 的 B 权重位于各自 logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_hybrid/2026-12-17_21-44-37_scratch17A 或 scratch17B 目录，最终权重 model_5999.pt。按标准上楼终止最少、爬升最高、水平位移最大依次筛选，均选到 model_3000.pt，仅供诊断。与上轮相比，初始化、探索噪声、课程起点及预算同时改变，不能单独归因于随机初始化。建议下一轮先固定单阶，逐档测量首阶通过率，再检验受阻后的卸载和抬轮奖励。详表见 docs/review/h85d435_hybrid_stairs_eval_zh.md。

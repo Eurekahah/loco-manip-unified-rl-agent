@@ -445,3 +445,15 @@ def test_disturbance_cooldown_blocks_repeated_adjustment():
 
     assert float(first["disturbance_scale"]) == pytest.approx(0.17)
     assert float(second["disturbance_scale"]) == pytest.approx(0.17)
+
+
+def test_accumulated_translation_handles_final_yaw_and_pure_rotation():
+    module = _module()
+    env = _Env(3)
+    env.command_manager.value[:] = torch.tensor([0.0, 0.0, 0.4])
+    env.scene.robot.data.root_pos_w[:, 0] = torch.tensor([2.0, 2.0, 0.0])
+    term = types.SimpleNamespace(metrics={"expected_translation_m": torch.tensor([3.0, 0.0, 3.0])})
+    env.command_manager.get_term = lambda name: term
+    module.stair_terrain_levels_fall_gated(env, torch.arange(3), use_accumulated_translation=True)
+    torch.testing.assert_close(env.scene.terrain.last_move_up, torch.tensor([True, False, False]))
+    torch.testing.assert_close(env.scene.terrain.last_move_down, torch.tensor([False, False, True]))

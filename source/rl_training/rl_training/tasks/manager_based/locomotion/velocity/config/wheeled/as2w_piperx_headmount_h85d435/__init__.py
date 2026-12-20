@@ -407,3 +407,21 @@ gym.register(
         ),
     },
 )
+
+
+for suffix, env_class, runner_class in (
+    ("RewardFix", "RewardFix", "RewardFixRunner"),
+    ("RewardFix-SingleKernel", "SingleKernel", "SingleKernelRunner"),
+    ("RewardFix-SingleKernel-3D", "SingleKernel3D", "SingleKernel3DRunner"),
+    ("RewardFix-CriticPriv", "CriticPriv", "CriticPrivRunner"),
+    ("RewardFix-CriticPriv-play", "CriticPrivPlay", "CriticPrivRunner"),
+):
+    gym.register(
+        id=f"History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Hybrid-Stairs-{suffix}-v0",
+        entry_point="isaaclab.envs:ManagerBasedRLEnv",
+        disable_env_checker=True,
+        kwargs={
+            "env_cfg_entry_point": f"{__name__}.low_level.ab_cfg:{env_class}",
+            "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:{runner_class}",
+        },
+    )

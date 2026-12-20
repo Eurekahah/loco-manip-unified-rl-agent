@@ -57,9 +57,12 @@ def main(env_cfg, agent_cfg):
     }
     counts: dict[str, dict[str, int]] = {}
     stair_checks = 0
+    stair_positive = {name: 0 for name in stair_names}
+    stair_negative = {name: 0 for name in stair_names}
     for _ in range(args_cli.resamples):
         velocity._resample_command(ids)
         body._resample_command(ids)
+        velocity._update_command()
         terrain_names = _terrain_names_for_envs(env, ids, stair_names)
         if terrain_names is None:
             raise RuntimeError("failed to resolve terrain categories")
@@ -71,7 +74,17 @@ def main(env_cfg, agent_cfg):
         if is_stair.any():
             stair_cmd = velocity.command[is_stair]
             stair_pose = body.command[is_stair]
-            if not torch.all(stair_cmd[:, 1:].abs() <= 1e-6):
+            if velocity.cfg.stair_3d_commands:
+                categories = velocity.command_category[is_stair]
+                ranges = (velocity._full_ranges_lin_vel_x, velocity._full_ranges_lin_vel_y, velocity._full_ranges_ang_vel_z)
+                for axis, (low, high) in enumerate(ranges):
+                    assert torch.all((stair_cmd[:, axis] >= low) & (stair_cmd[:, axis] <= high))
+                    pure = stair_cmd[categories == axis + 1]
+                    assert torch.all(pure[:, axis].abs() > velocity.cfg.min_command_lin_xy)
+                    assert torch.all(pure[:, [i for i in range(3) if i != axis]] == 0)
+                assert not velocity.is_standing_env[is_stair].any()
+                assert not velocity.is_heading_env[is_stair].any()
+            elif not torch.all(stair_cmd[:, 1:].abs() <= 1e-6):
                 raise RuntimeError("stairs received non-vx velocity")
             if not torch.all(stair_pose[:, 1:].abs() <= 1e-6):
                 raise RuntimeError("stairs received nonzero pitch/roll")
@@ -80,6 +93,16 @@ def main(env_cfg, agent_cfg):
                 torch.full_like(stair_pose[:, 0], body.cfg.stair_height),
             ):
                 raise RuntimeError("stairs did not receive the fixed body height")
+            if velocity.cfg.stair_exclude_near_zero and not velocity.cfg.stair_3d_commands:
+                low, high = velocity._full_ranges_lin_vel_x
+                vx = stair_cmd[:, 0]
+                assert torch.all((vx >= low) & (vx <= high))
+                assert torch.all(vx.abs() > velocity.cfg.min_command_lin_xy)
+                for name in stair_names:
+                    mask = torch.tensor([terrain == name for terrain in terrain_names], device=env.device)
+                    values = velocity.command[mask, 0]
+                    stair_positive[name] += int((values > 0).sum())
+                    stair_negative[name] += int((values < 0).sum())
             stair_checks += int(is_stair.sum())
         for name, env_mask in zip(
             terrain_names,
@@ -100,6 +123,21 @@ def main(env_cfg, agent_cfg):
             for name in category_names.values()
         )
         print(f"{terrain_name}: {distribution}")
+    if velocity.cfg.stair_exclude_near_zero and not velocity.cfg.stair_3d_commands:
+        for name in stair_names:
+            total = stair_positive[name] + stair_negative[name]
+            if total == 0:
+                raise RuntimeError(f"No samples for {name}")
+            ratio = stair_positive[name] / total
+            expected = (high - velocity.cfg.min_command_lin_xy) / (high - low - 2 * velocity.cfg.min_command_lin_xy)
+            if abs(ratio - expected) > 0.10:
+                raise RuntimeError(f"{name}: positive ratio {ratio:.3f} differs from {expected:.3f}")
+            print(f"{name}: positive={ratio:.3f} negative={1-ratio:.3f}")
+    if velocity.cfg.stair_3d_commands:
+        for name in stair_names:
+            total = sum(counts[name].values())
+            for category, ratio in (("uniform", 0.5), ("vx", 0.3), ("vy", 0.1), ("yaw", 0.1)):
+                assert abs(counts[name].get(category, 0) / total - ratio) < 0.08
     print("[probe] PASS")
     print("=" * 78)
     env.close()

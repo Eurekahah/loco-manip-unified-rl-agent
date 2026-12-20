@@ -369,3 +369,53 @@ python scripts\teleoperation\teleop_as2w_h85d435.py `
 启动器会校验 `kind=history`、`policy_obs_dim=83`、`history_length=10`、
 `history_single_step_dim=70` 和 `action_dim=16`，避免把训练态 `model_*.pt`
 或布局不匹配的策略误用于遥操。只查看最终子进程命令可加 `--print-command`。
+
+
+## 2026-12-17 RewardFix 与 CriticPriv 启动记录
+
+h85A_4096 和 h85B_4096 为双机并行训练的实验模型，起点为 Hybrid Reset-Fix model_5999.pt。部署布局自检通过，尚未通过地形评测，保持现有默认候选。
+
+### 12 月 17 日双机运行更新
+
+17:41 起两臂在独立 RTX 3090 上并行，635 的串行队列已取消，A 进程继续运行。
+
+| 组别 | SSH 端口 | /root/autodl-tmp 下的目录 | 日志 |
+| --- | --- | --- | --- |
+| RewardFix | 635 | loco-manip-h85d435-retrain-v2 | /tmp/h85A4096.log |
+| CriticPriv | 381 | loco-manip-h85d435-critic381 | /tmp/h85B4096.log |
+
+381 复用本机 retrain-v2 的机器人资产，训练代码和 H85D435 资产共 455 个文件与 635 哈希一致，基线权重另行校验一致。两机使用各自目录设置 PYTHONPATH。381 重新通过命令采样和 16 环境两轮测试。开销对比优先使用 635 同机短测，双机步时也受主机负载影响。
+
+## 2026-12-17 双机完训与标准楼梯判定
+
+两臂均完成 2000 轮，最终权重为 model_1999.pt。下表路径相对于各机 logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_hybrid/。按标准上楼梯终止数最少、爬升最高、位移最大的顺序筛选。
+
+| 组别 | 最佳诊断权重 | 标准 up-mid 水平位移 / 爬升 (m) | 末 100 轮平均 value loss | 末 100 轮平均秒数 |
+| --- | --- | --- | --- | --- |
+| A | 2026-12-17_17-29-11_h85A_4096/model_1999.pt | 0.771 / +0.086 | 0.01702 | 3.926 |
+| B | 2026-12-17_17-41-08_h85B_4096/model_1000.pt | 0.824 / +0.087 | 0.00984 | 4.069 |
+
+两组标准上楼梯均零终止，但距离与爬升均未达标。维持默认部署模型，结束本轮训练。B 末段价值损失低约 42%，同机短测开销约 9.5%，保留为训练选项，actor 保持盲策略。单种子下两组最佳爬升相差不足 1 mm，无法据此认定跨阶能力改善。下一轮只调整训练上楼梯的 riser 高度范围以匹配标准任务。详见 docs/review/h85d435_hybrid_stairs_eval_zh.md。
+
+## 2026-12-18 从零训练验收
+
+**停止本轮训练，维持原部署候选。** 两臂各 6000 轮，上楼课程平均等级在每轮日志中均为 0。四档标准上楼共 128 次环境测试，无一次爬升达到 5 cm。上轮续训最佳 A、B 的平均爬升为 8.6 和 8.7 cm，本次从零训练均未复现。B 的末段价值损失略高，未显示额外 critic 观测能突破首阶。保留实现供研究，不作为默认配置。
+
+635 的 A 与 381 的 B 权重位于各自 logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_hybrid/2026-12-17_21-44-37_scratch17A 或 scratch17B 目录，最终权重 model_5999.pt。按标准上楼终止最少、爬升最高、水平位移最大依次筛选，均选到 model_3000.pt，仅供诊断。与上轮相比，初始化、探索噪声、课程起点及预算同时改变，不能单独归因于随机初始化。建议下一轮先固定单阶，逐档测量首阶通过率，再检验受阻后的卸载和抬轮奖励。详表见 docs/review/h85d435_hybrid_stairs_eval_zh.md。
+
+
+## 2026-12-18 Hybrid SingleKernel 双种子从零重训
+
+两组均完成 6000 轮并保存最终权重 model_5999.pt。635 seed42 的 run 为 2026-12-18_15-58-50_hybrid_v2_single_seed42，381 seed43 为 2026-12-18_15-59-24_hybrid_v2_single_seed43。均位于各机 logs/rsl_rl/history_anchor_as2w_piperx_headmount_h85d435_hybrid/，本地复制位于 logs/eval/hybrid_v2_single_seed42、logs/eval/hybrid_v2_single_seed43。
+
+训练上楼课程双种子分别升至约 6 级；标准上楼 +0.3 m/s 仍未达标，+0.6 m/s 固定朝向 seed43 达 4.133 m / 0.461 m / 零终止。非楼梯偏航和姿态性能有退化。保留原部署候选，新权重为研究候选。完整记录见 [双种子实验结果](review/h85d435_hybrid_single_kernel_results_zh.md)。
+
+
+## 2026-12-20 Hybrid V3 双种子研究模型
+
+| 种子 | 最终权重 | 平地纯偏航 +0.4/-0.4 MAE (rad/s) | 标准+0.3上楼位移/爬升 (m) |
+|---|---|---|---|
+| 42 | `logs/eval/hybrid_v3_seed42/model_14999.pt` | 0.086/0.078 | 0.102/0.001 |
+| 43 | `logs/eval/hybrid_v3_seed43/model_14999.pt` | 0.083/0.065 | 0.263/0.009 |
+
+均完成15000轮从零训练，恢复原地偏航跟踪，低速上楼未达验收。保留为研究模型，维持既有部署候选。完整数据、轨迹与视频见各权重同目录，详见 [V3 双种子实验报告](review/h85d435_hybrid_v3_results_zh.md)。

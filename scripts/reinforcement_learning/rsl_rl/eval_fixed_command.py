@@ -119,6 +119,7 @@ parser.add_argument(
 )
 parser.add_argument("--label", type=str, default=None, help="表里的策略名（默认取 checkpoint 的父目录名）")
 parser.add_argument("--out", type=str, default=None, help="把结果 JSON 写到这里")
+parser.add_argument("--trajectory", action="store_true", help="Save per-environment stair trajectory including the final warmup.")
 parser.add_argument(
     "--stair_metrics",
     action="store_true",
@@ -151,6 +152,8 @@ cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 # --checkpoint 由 cli_args.add_rsl_rl_args 提供（默认 None），这里只做"必填"校验
+if args_cli.trajectory and (not args_cli.out or not args_cli.stair_metrics):
+    parser.error("--trajectory requires --out and --stair_metrics")
 if not args_cli.checkpoint:
     parser.error("必须给 --checkpoint <run 目录>/model_<iter>.pt（训练 checkpoint，不是 exported_deploy/）")
 # clear out sys.argv for Hydra
@@ -417,7 +420,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             obs = pin_and_step(policy(obs))
         obs = force_episode_boundary(obs)
         # 4) 边界 reset 后机器人还要落稳；再预热一次，位移统计才不含 reset 瞬态
+        trajectory = []
+        def record_trajectory():
+            if args_cli.trajectory:
+                root = robot.data.root_pos_w - unwrapped.scene.env_origins
+                wheels = robot.data.body_pos_w[:, stair_foot_ids] - unwrapped.scene.env_origins[:, None, :]
+                forces = stair_sensor.data.net_forces_w[:, stair_sensor_foot_ids]
+                heading = robot.data.heading_w[:, None]
+                trajectory.append(torch.cat((root, wheels.flatten(1), forces.flatten(1), heading), dim=1).clone().cpu())
         for _ in range(args_cli.warmup):
+            record_trajectory()
             obs = pin_and_step(policy(obs))
 
         ret = torch.zeros(n_envs, device=device)
@@ -433,6 +445,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         ep_lengths: list[float] = []
         steps_xy: list[torch.Tensor] = []
         steps_yaw: list[torch.Tensor] = []
+        actual_yaw = []
+        actual_command = []
+        unwrapped_heading = torch.zeros(n_envs, device=device)
+        previous_heading = robot.data.heading_w.clone()
         term_counts = {name: 0 for name in term_names}
         start_xy = robot.data.root_pos_w[:, :2].clone()
         start_heading = robot.data.heading_w.clone()
@@ -450,11 +466,18 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             }
 
         for _ in range(args_cli.steps):
+            record_trajectory()
             # 误差用"动作施加前"的状态算，避免把 done env 的 reset 状态算进来
             lin_vel = robot.data.root_lin_vel_b[:, :2]
             ang_vel_z = robot.data.root_ang_vel_b[:, 2]
             err_xy = torch.norm(cmd_t[:, :2] - lin_vel, dim=-1)
             err_yaw = torch.abs(cmd_t[:, 2] - ang_vel_z)
+            actual_yaw.append(ang_vel_z.clone())
+            actual_command.append(term.command[:, 2].clone())
+            heading = robot.data.heading_w.clone()
+            delta = heading - previous_heading
+            unwrapped_heading += torch.atan2(torch.sin(delta), torch.cos(delta))
+            previous_heading = heading
             if stair_state is not None:
                 root_z_gain = robot.data.root_pos_w[:, 2] - stair_state["start_root_z"]
                 stair_state["root_z_gain_sum"] += root_z_gain
@@ -514,6 +537,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
                 err_xy_sum[done] = 0.0
                 err_yaw_sum[done] = 0.0
 
+        if args_cli.trajectory:
+            import numpy as np
+            record_trajectory()
+            if not args_cli.out or not args_cli.stair_metrics:
+                raise ValueError("--trajectory requires --out and --stair_metrics")
+            np.save(f"{args_cli.out}.cmd{len(rows)}.npy", torch.stack(trajectory).numpy())
         n_ep = len(ep_returns)
         disp_xy = float(torch.norm(robot.data.root_pos_w[:, :2] - start_xy, dim=1).mean())
         disp_yaw = float((robot.data.heading_w - start_heading).abs().mean())
@@ -591,6 +620,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             ),
             "err_vel_xy": float(torch.stack(steps_xy).mean()),
             "err_vel_yaw": float(torch.stack(steps_yaw).mean()),
+            "actual_yaw_mean": float(torch.stack(actual_yaw).mean()),
+            "actual_yaw_env_means": torch.stack(actual_yaw).mean(0).tolist(),
+            "actual_command_yaw_mean": float(torch.stack(actual_command).mean()),
+            "yaw_mae_env": (torch.stack(actual_yaw) - cmd_t[:, 2]).abs().mean(0).tolist(),
+            "yaw_sign_hit": float((torch.stack(actual_yaw) * cmd_t[:, 2] > 0).float().mean()) if cmd[2] else None,
+            "unwrapped_heading_env": unwrapped_heading.tolist(),
             "body_height_error_m": float(height_err_sum / max(metric_samples, 1)),
             "body_pitch_error_rad": float(pitch_err_sum / max(metric_samples, 1)),
             "ee_position_error_m": float(ee_pos_err_sum / max(metric_samples, 1)),

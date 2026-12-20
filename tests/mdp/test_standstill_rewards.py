@@ -346,7 +346,7 @@ def test_capped_air_time_rewards_only_first_contact_and_caps_bonus(rewards_modul
     env = _env(cmd_xy=(0.5, 0.0), n=2)
 
     class _ContactData:
-        last_air_time = torch.tensor([[0.18, 0.20, 0.16, 0.25], [0.30, 0.30, 0.30, 0.30]])
+        last_air_time = torch.tensor([[0.18, 0.20, 0.01, 0.25], [0.30, 0.30, 0.30, 0.30]])
 
     class _ContactSensor:
         data = _ContactData()
@@ -365,4 +365,31 @@ def test_capped_air_time_rewards_only_first_contact_and_caps_bonus(rewards_modul
         threshold=0.15,
         max_bonus=0.10,
     )
-    torch.testing.assert_close(out, torch.tensor([0.04, 0.40]))
+    torch.testing.assert_close(out, torch.tensor([0.03, 0.40]))
+
+
+def test_signed_air_time_first_contact(rewards_module):
+    module = rewards_module
+    env = _env(cmd_xy=(0.5, 0.0), n=6)
+    env.scene.sensors = {
+        "contact": types.SimpleNamespace(
+            data=types.SimpleNamespace(last_air_time=torch.tensor([[0.05], [0.15], [0.25], [0.40], [0.05], [0.40]])),
+            compute_first_contact=lambda dt: torch.tensor([[True], [True], [True], [True], [False], [True]]),
+        )
+    }
+    env.command_manager.cmd[-1] = 0
+    result = module.feet_air_time_capped(
+        env, "base_velocity", module.SceneEntityCfg("contact", body_ids=[0]), 0.15, signed=True
+    )
+    torch.testing.assert_close(result, torch.tensor([-0.10, 0.0, 0.10, 0.10, 0.0, 0.0]))
+
+
+def test_single_kernel_planar_error(rewards_module):
+    env = _env(cmd_xy=(0.0, 0.0), n=7)
+    env.scene["robot"].data.root_lin_vel_b[:, :2] = torch.tensor([
+        [0.0, 0.0], [0.1**0.5, 0.0], [-0.3, 0.0], [0.3, 0.0],
+        [0.0, -0.3], [0.18, 0.24], [-0.18, -0.24],
+    ])
+    result = rewards_module.track_lin_vel_xy_single_exp(env, 0.1**0.5, "base_velocity")
+    torch.testing.assert_close(result, torch.exp(-torch.tensor([0., 1., 0.9, 0.9, 0.9, 0.9, 0.9])))
+    assert 2 * result[0] == 2

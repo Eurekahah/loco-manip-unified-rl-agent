@@ -100,6 +100,7 @@ def stair_terrain_levels_fall_gated(
     max_demotion_distance: float = 0.8,
     max_fall_rate: float = 0.02,
     min_required_distance: float = 0.2,
+    use_accumulated_translation: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Promote only after useful stair progress with a low rolling fall rate."""
     terrain: TerrainImporter = env.scene.terrain
@@ -129,6 +130,9 @@ def stair_terrain_levels_fall_gated(
     )
     command = env.command_manager.get_command("base_velocity")[env_ids]
     required = torch.norm(command[:, :2], dim=1) * env.max_episode_length_s
+    if use_accumulated_translation:
+        velocity_term = env.command_manager.get_term("base_velocity")
+        required = velocity_term.metrics["expected_translation_m"][env_ids]
     fell = env.termination_manager.terminated[env_ids].bool()
     category_ids, category_names = _terrain_category_ids(terrain)
     category_fall_rates: dict[int, torch.Tensor] = {}

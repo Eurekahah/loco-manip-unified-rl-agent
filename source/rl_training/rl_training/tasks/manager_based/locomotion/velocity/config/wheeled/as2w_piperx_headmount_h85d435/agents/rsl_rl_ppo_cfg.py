@@ -208,3 +208,35 @@ class AS2WPiperXH85D435RoughRetrainHybridStairsPPORunnerCfg(
         self.policy.max_noise_std = 0.35
         self.algorithm.learning_rate = 8.0e-5
         self.algorithm.constraint_coef_schedule = (0.10, 0.10, 0, 6000)
+
+
+@configclass
+class RewardFixRunner(AS2WPiperXH85D435RoughRetrainHybridStairsPPORunnerCfg):
+    max_iterations = 2000
+
+
+@configclass
+class CriticPrivRunner(RewardFixRunner):
+    def __post_init__(self):
+        super().__post_init__()
+        self.obs_groups = dict(self.obs_groups, critic=["critic", "privileged", "critic_extra"])
+
+@configclass
+class SingleKernelRunner(RewardFixRunner):
+    max_iterations = 6000
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.policy.init_noise_std = 0.30
+        self.policy.max_noise_std = 0.50
+        self.algorithm.learning_rate = 3.0e-4
+
+
+@configclass
+class SingleKernel3DRunner(SingleKernelRunner):
+    experiment_name = "history_anchor_as2w_piperx_headmount_h85d435_hybrid_v3"
+    max_iterations = 15000
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.algorithm.constraint_coef_schedule = (0.0, 0.10, 3000, 7000)

@@ -35,6 +35,7 @@ parser.add_argument(
     "--agent", type=str, default="rsl_rl_cfg_entry_point", help="Name of the RL agent configuration entry point."
 )
 parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment")
+parser.add_argument("--hybrid_scratch", action="store_true", help="Start matched Hybrid A/B runs from level zero.")
 parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy training iterations.")
 parser.add_argument(
     "--reset_iteration",
@@ -148,6 +149,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             env_cfg.debug_vis = False
 
 
+    if args_cli.hybrid_scratch:
+        if "Hybrid-Stairs-RewardFix" not in args_cli.task or agent_cfg.resume or args_cli.checkpoint or args_cli.reset_iteration:
+            raise ValueError("Hybrid scratch requires RewardFix without resume or checkpoint")
+        env_cfg.initial_terrain_level = 0
+        env_cfg.scene.terrain.max_init_terrain_level = 0
+        env_cfg.curriculum.disturbance_levels_fall_gated.params["initial_scale"] = 0.20
+
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
 
@@ -198,6 +206,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # wrap around environment for rsl-rl
     env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
 
+    if args_cli.hybrid_scratch:
+        torch.manual_seed(agent_cfg.seed)
     # create runner from rsl-rl
     if agent_cfg.class_name == "OnPolicyRunner":
         runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
@@ -207,13 +217,20 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         runner = OnPolicyRunnerHis(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
     else:
         raise ValueError(f"Unsupported runner class: {agent_cfg.class_name}")
+    if args_cli.hybrid_scratch:
+        from ab_start import matched_scratch
+        matched_scratch(runner.alg.policy, env, agent_cfg.seed)
     # write git state to logs
     runner.add_git_repo_to_log(__file__)
     # load the checkpoint
     if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
         # load previously trained model
-        runner.load(resume_path)
+        if args_cli.reset_iteration and "Hybrid-Stairs-RewardFix" in args_cli.task:
+            from ab_start import warm_start
+            warm_start(runner.alg.policy, resume_path, env.get_observations(), "CriticPriv" in args_cli.task)
+        else:
+            runner.load(resume_path)
         if args_cli.reset_iteration:
             runner.current_learning_iteration = 0
             print("[INFO]: Reset learning iteration counter to 0 for this fine-tune run.")

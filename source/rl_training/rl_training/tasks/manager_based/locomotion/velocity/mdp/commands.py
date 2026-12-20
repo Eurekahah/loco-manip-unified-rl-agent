@@ -144,6 +144,8 @@ class UniformThresholdVelocityCommand(mdp.UniformVelocityCommand):
             ]
         )
         self.special_command_sampling_enabled = special_ratio > 0.0
+        if cfg.stair_3d_commands:
+            self.metrics["expected_translation_m"] = torch.zeros(self.num_envs, device=self.device)
         self.command_category = torch.full(
             (self.num_envs,), self.CATEGORY_UNIFORM, dtype=torch.long, device=self.device
         )
@@ -204,11 +206,16 @@ class UniformThresholdVelocityCommand(mdp.UniformVelocityCommand):
             )
             stair_ids = env_ids[stair_mask]
             env_ids = env_ids[~stair_mask]
-            if stair_ids.numel() > 0:
+            if stair_ids.numel() > 0 and self.cfg.stair_3d_commands:
+                self._sample_stair_3d(stair_ids)
+            elif stair_ids.numel() > 0:
                 bounds = self.cfg.stair_lin_vel_x_range or self._full_ranges_lin_vel_x
-                self.vel_command_b[stair_ids, 0] = torch.empty(
-                    stair_ids.numel(), device=self.device
-                ).uniform_(float(bounds[0]), float(bounds[1]))
+                if self.cfg.stair_exclude_near_zero:
+                    self.vel_command_b[stair_ids, 0] = self._sample_special_axis(stair_ids.numel(), bounds)
+                else:
+                    self.vel_command_b[stair_ids, 0] = torch.empty(
+                        stair_ids.numel(), device=self.device
+                    ).uniform_(float(bounds[0]), float(bounds[1]))
                 self.vel_command_b[stair_ids, 1:] = 0.0
                 self.is_standing_env[stair_ids] = False
                 self.is_heading_env[stair_ids] = False
@@ -294,8 +301,32 @@ class UniformThresholdVelocityCommand(mdp.UniformVelocityCommand):
             deadband=float(getattr(self.cfg, "near_zero_cmd_deadband", 0.0)),
         )
     
+    def _sample_stair_3d(self, ids: torch.Tensor):
+        """Sample 50% mixed, 30% vx, 10% vy and 10% yaw commands."""
+        slot = torch.rand(ids.numel(), device=self.device)
+        bounds = (self._full_ranges_lin_vel_x, self._full_ranges_lin_vel_y, self._full_ranges_ang_vel_z)
+        self.vel_command_b[ids] = 0.0
+        self.is_standing_env[ids] = False
+        self.is_heading_env[ids] = False
+        mixed = ids[slot >= 0.5]
+        self.command_category[mixed] = self.CATEGORY_UNIFORM
+        for axis, (low, high) in enumerate(bounds):
+            self.vel_command_b[mixed, axis] = torch.empty(mixed.numel(), device=self.device).uniform_(low, high)
+        small = self.vel_command_b[mixed, :2].norm(dim=1) <= self.cfg.min_command_lin_xy
+        self.vel_command_b[mixed[small], :2] = 0.0
+        for axis, (lower, upper, category) in enumerate((
+            (0.0, 0.3, self.CATEGORY_LIN_X),
+            (0.3, 0.4, self.CATEGORY_LIN_Y),
+            (0.4, 0.5, self.CATEGORY_ANG_Z),
+        )):
+            selected = ids[(slot >= lower) & (slot < upper)]
+            self.vel_command_b[selected, axis] = self._sample_special_axis(selected.numel(), bounds[axis])
+            self.command_category[selected] = category
+
     def _update_metrics(self):
         super()._update_metrics()
+        if self.cfg.stair_3d_commands:
+            self.metrics["expected_translation_m"] += self.vel_command_b[:, :2].norm(dim=1) * self._env.step_dt
         self.metrics["end_error_lin_vel"] = torch.norm(self.vel_command_b[:, :2] - self.robot.data.root_lin_vel_b[:, :2], dim=-1)
         self.metrics["end_error_ang_vel"] = torch.abs(self.vel_command_b[:, 2] - self.robot.data.root_ang_vel_b[:, 2])
 
@@ -325,6 +356,12 @@ class UniformThresholdVelocityCommandCfg(mdp.UniformVelocityCommandCfg):
 
     stair_terrain_names: tuple[str, ...] = ()
     """Terrain categories that always use a simplified pure-vx command."""
+
+    stair_3d_commands: bool = False
+    """Enable the independent three-axis stair sampling distribution."""
+
+    stair_exclude_near_zero: bool = False
+    """Use the pure-axis dead-zone exclusion on stair commands."""
 
     stair_lin_vel_x_range: tuple[float, float] | None = None
     """Forward-speed range used on stair terrain categories."""
