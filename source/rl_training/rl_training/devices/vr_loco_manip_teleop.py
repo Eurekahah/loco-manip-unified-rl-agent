@@ -222,8 +222,14 @@ class VRLocoManipTeleop(DeviceBase):
         self._xlevr_cfg = XLeVRConfig()
         self._xlevr_cfg.enable_vr   = True
         self._xlevr_cfg.enable_https = True
-        self._xlevr_cfg.certfile = os.path.join(XLEVR_PATH, "cert.pem")
-        self._xlevr_cfg.keyfile  = os.path.join(XLEVR_PATH, "key.pem")
+        certfile = os.environ.get("XLEVR_CERTFILE")
+        keyfile = os.environ.get("XLEVR_KEYFILE")
+        if bool(certfile) != bool(keyfile):
+            raise ValueError("Set both XLEVR_CERTFILE and XLEVR_KEYFILE to use a custom certificate")
+        self._xlevr_cfg.certfile = certfile or os.path.join(XLEVR_PATH, "cert.pem")
+        self._xlevr_cfg.keyfile = keyfile or os.path.join(XLEVR_PATH, "key.pem")
+        self._ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self._ssl_context.load_cert_chain(self._xlevr_cfg.certfile, self._xlevr_cfg.keyfile)
 
         self._command_queue = asyncio.Queue()
         self._vr_server     = VRWebSocketServer(
@@ -754,10 +760,8 @@ class VRLocoManipTeleop(DeviceBase):
         httpd = http.server.ThreadingHTTPServer(
             (self._xlevr_cfg.host_ip, self._xlevr_cfg.https_port), handler
         )
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         print(f"[VR Device] Loading SSL cert from {self._xlevr_cfg.certfile} and key from {self._xlevr_cfg.keyfile}...")
-        ctx.load_cert_chain(self._xlevr_cfg.certfile, self._xlevr_cfg.keyfile)
-        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        httpd.socket = self._ssl_context.wrap_socket(httpd.socket, server_side=True)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         print(f"🌐 HTTPS server on port {self._xlevr_cfg.https_port}")
         # except Exception as exc:

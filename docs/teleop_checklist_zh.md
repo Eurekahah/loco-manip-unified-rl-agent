@@ -396,7 +396,7 @@ conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\tele
 
 ### H85D435 专用遥操
 
-Quest USB 全景和辅助相机的 headless 启动命令见 [H85D435 专用 VR 指南](h85d435_quest3s_teleop_zh.md#1-启动遥操)。以下 WebRTC 桌面直播命令用于键盘和 GUI 操作。
+Quest USB/Wi-Fi 全景和辅助相机的 headless 启动命令见 [H85D435 专用 VR 指南](h85d435_quest3s_teleop_zh.md#1-启动遥操)。以下 WebRTC 桌面直播命令用于键盘和 GUI 操作。
 
 H85D435 任务使用完整 `AS2W_PiperX_HeadMount_H85D435` 资产、H85D435 命令几何，
 以及当前最优的平地速度/height/pitch attitude 策略。该策略的训练命令范围为

@@ -13,6 +13,7 @@ from aiortc import RTCConfiguration, RTCPeerConnection, RTCRtpSender, RTCSession
 from av import VideoFrame, CodecContext
 import struct
 from frame_source import DEFAULT_PATH, atlas_layout, read_latest
+from jetson_encoder import JetsonEncoder, jetson_gstreamer
 
 ROOT = Path(__file__).resolve().parent
 WEB_UI = ROOT.parents[2] / "source/rl_training/rl_training/xtrainer_utils/XLeVR/web-ui"
@@ -67,12 +68,15 @@ class CameraTrack(VideoStreamTrack):
 
 def make_encoder(name, width, height):
     """Open a low-latency encoder sized to the actual published atlas."""
+    bitrate = {960: 4_000_000, 1440: 8_000_000, 1920: 12_000_000}[width]
+    if name == "jetson":
+        return JetsonEncoder(width, height, bitrate)
     encoder = CodecContext.create(name, "w")
     encoder.width, encoder.height = width, height
     encoder.pix_fmt = "yuv420p"
     encoder.time_base = Fraction(1, 90000)
     encoder.framerate = Fraction(15)
-    encoder.bit_rate = {960: 4_000_000, 1440: 8_000_000, 1920: 12_000_000}[width]
+    encoder.bit_rate = bitrate
     encoder.gop_size = 15
     encoder.max_b_frames = 0
     encoder.options = ({"preset": "p3", "tune": "ull", "profile": "baseline",
@@ -144,16 +148,23 @@ async def create_app(args):
                 except asyncio.TimeoutError:
                     continue
                 if encoder is None or (encoder.width, encoder.height) != (frame.width, frame.height):
-                    encoder = make_encoder(args.encoder, frame.width, frame.height)
+                    if isinstance(encoder, JetsonEncoder):
+                        await asyncio.to_thread(encoder.close)
+                    encoder = await asyncio.to_thread(make_encoder, args.encoder, frame.width, frame.height)
                 packets = await asyncio.to_thread(encoder.encode, frame)
                 for packet in packets:
-                    timestamp = int(packet.pts * packet.time_base * 1_000_000)
-                    payload = struct.pack("!BQ", int(packet.is_keyframe), timestamp) + bytes(packet)
+                    if isinstance(encoder, JetsonEncoder):
+                        payload = struct.pack("!BQ", int(packet.keyframe), packet.timestamp_us) + packet.data
+                    else:
+                        timestamp = int(packet.pts * packet.time_base * 1_000_000)
+                        payload = struct.pack("!BQ", int(packet.is_keyframe), timestamp) + bytes(packet)
                     await asyncio.wait_for(ws.send_bytes(payload), 0.5)
         except (ConnectionError, asyncio.TimeoutError):
             pass
         finally:
             reader.cancel()
+            if isinstance(encoder, JetsonEncoder):
+                await asyncio.to_thread(encoder.close)
             track.stop()
             await ws.close()
         return ws
@@ -180,7 +191,12 @@ if __name__ == "__main__":
     parser.add_argument("--test", action="store_true")
     parser.add_argument("--quality", choices=("sd", "balanced", "hd"), default="hd", help="Synthetic test atlas quality")
     parser.add_argument("--no-turn", action="store_true")
-    parser.add_argument("--encoder", choices=("h264_nvenc", "libx264"), default="h264_nvenc")
+    parser.add_argument("--encoder", choices=("auto", "h264_nvenc", "libx264", "jetson"), default="auto")
     parser.add_argument("--frame-path", default=DEFAULT_PATH)
     args = parser.parse_args()
+    if args.encoder == "auto":
+        args.encoder = "jetson" if Path("/etc/nv_tegra_release").exists() else "h264_nvenc"
+    if args.encoder == "jetson":
+        jetson_gstreamer()
+    print(f"H.264 encoder: {args.encoder}", flush=True)
     web.run_app(create_app(args), host="127.0.0.1", port=args.port)
