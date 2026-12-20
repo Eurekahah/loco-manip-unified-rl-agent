@@ -91,6 +91,7 @@ parser.add_argument(
     default="History-Adaptation-Deeprobotics-M20-play-v0",
     help="任务名；默认用 -play- 版本（完整难度、无课程漂移）",
 )
+parser.add_argument("--ignore_checkpoint_critic", action="store_true", help="Evaluate the inference policy with a different critic observation layout.")
 parser.add_argument("--agent", type=str, default="rsl_rl_cfg_entry_point", help="Name of the RL agent configuration entry point.")
 parser.add_argument("--seed", type=int, default=42, help="Seed used for the environment")
 parser.add_argument(
@@ -342,7 +343,18 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
 
     # load previously trained model（和 play.py 同一条路径：runner + 推理策略）
     runner = OnPolicyRunnerHis(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
-    runner.load(ckpt)
+    if args_cli.ignore_checkpoint_critic:
+        # Fixed-command evaluation only calls the inference policy. Preserve strict
+        # loading for every non-critic parameter, including the history encoder.
+        model = runner.alg.policy
+        saved = torch.load(ckpt, map_location=device, weights_only=False)["model_state_dict"]
+        critic_prefixes = ("critic.", "critic_obs_normalizer.")
+        state = {k: v for k, v in saved.items() if not k.startswith(critic_prefixes)}
+        state.update({k: v for k, v in model.state_dict().items() if k.startswith(critic_prefixes)})
+        model.load_state_dict(state, strict=True)
+        print("[INFO] Loaded inference weights; critic initialized for evaluation environment.")
+    else:
+        runner.load(ckpt, load_optimizer=False)
     policy = runner.get_inference_policy(device=device)
 
     term = unwrapped.command_manager.get_term("base_velocity")

@@ -42,7 +42,10 @@ def matched_scratch(policy, env, seed):
     assert [dims[k] for k in ("policy", "history", "privileged", "critic")] == [83, 700, 54, 86]
     assert policy.actor[-1].out_features == 16
     assert terrain.terrain_levels.max().item() == 0
-    assert policy.critic[0].in_features == 140 + dims.get("critic_extra", 0)
+    extra_dims = dims.get("critic_extra", 0) + dims.get("critic_scan", 0)
+    if "critic_scan" in obs:
+        assert dims["critic_scan"] == 187 and torch.isfinite(obs["critic_scan"]).all()
+    assert policy.critic[0].in_features == 140 + extra_dims
     torch.manual_seed(seed + 1)
     reference = copy.deepcopy(policy.critic).cpu()
     reference[0] = torch.nn.Linear(140, 512)
@@ -50,7 +53,7 @@ def matched_scratch(policy, env, seed):
         if isinstance(layer, torch.nn.Linear):
             layer.reset_parameters()
     state = reference.state_dict()
-    state["0.weight"] = torch.nn.functional.pad(state["0.weight"], (0, dims.get("critic_extra", 0)))
+    state["0.weight"] = torch.nn.functional.pad(state["0.weight"], (0, extra_dims))
     policy.critic.load_state_dict(state)
     digest = hashlib.sha256()
     for key, value in sorted(policy.state_dict().items()):

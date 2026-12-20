@@ -240,3 +240,30 @@ class SingleKernel3DRunner(SingleKernelRunner):
     def __post_init__(self):
         super().__post_init__()
         self.algorithm.constraint_coef_schedule = (0.0, 0.10, 3000, 7000)
+
+
+@configclass
+class HybridV4Runner(SingleKernel3DRunner):
+    experiment_name = "history_anchor_as2w_piperx_headmount_h85d435_hybrid_v4"
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.seed = 42
+        self.policy.init_noise_std = 1.0
+        self.policy.max_noise_std = 1.0
+        self.algorithm.entropy_coef = 0.003
+        self.algorithm.teacher_recon_coef = 1.0
+
+
+@configclass
+class HybridV4ScanRunner(HybridV4Runner):
+    def __post_init__(self):
+        super().__post_init__()
+        self.obs_groups = dict(self.obs_groups, critic=["critic", "privileged", "critic_scan"])
+
+
+@configclass
+class HybridV4ScanNoReconRunner(HybridV4ScanRunner):
+    def __post_init__(self):
+        super().__post_init__()
+        self.algorithm.teacher_recon_coef = 0.0

@@ -415,6 +415,11 @@ for suffix, env_class, runner_class in (
     ("RewardFix-SingleKernel-3D", "SingleKernel3D", "SingleKernel3DRunner"),
     ("RewardFix-CriticPriv", "CriticPriv", "CriticPrivRunner"),
     ("RewardFix-CriticPriv-play", "CriticPrivPlay", "CriticPrivRunner"),
+    ("RewardFix-V4-Scan-Recon", "HybridV4Scan", "HybridV4ScanRunner"),
+    ("RewardFix-V4-Scan-NoRecon", "HybridV4Scan", "HybridV4ScanNoReconRunner"),
+    ("RewardFix-V4-NoScan-Recon", "HybridV4Base", "HybridV4Runner"),
+    ("RewardFix-V4-Scan-Recon-play", "HybridV4ScanPlay", "HybridV4ScanRunner"),
+    ("RewardFix-V4-Scan-NoRecon-play", "HybridV4ScanPlay", "HybridV4ScanNoReconRunner"),
 ):
     gym.register(
         id=f"History-Adaptation-AS2W-PiperX-HeadMount-H85D435-Hybrid-Stairs-{suffix}-v0",

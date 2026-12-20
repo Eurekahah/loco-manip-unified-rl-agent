@@ -95,3 +95,44 @@ class SingleKernel3D(SingleKernel):
         self.commands.base_velocity.stair_3d_commands = True
         self.curriculum.terrain_levels.params["use_accumulated_translation"] = True
         self.rewards.track_ang_vel_z_exp.weight = 1.0
+
+def terrain_height_scan(env):
+    """Critic-only ground height relative to the robot root, in metres."""
+    root_z = env.scene["robot"].data.root_pos_w[:, 2:3]
+    hit_z = env.scene["height_scanner"].data.ray_hits_w[..., 2]
+    return torch.where(torch.isfinite(hit_z), root_z - hit_z, 0.0).clamp(-1.0, 1.0)
+
+
+@configclass
+class CriticScanGroup(ObservationGroupCfg):
+    height_scan = ObservationTermCfg(func=terrain_height_scan)
+
+
+@configclass
+class HybridV4Base(SingleKernel3D):
+    def __post_init__(self):
+        super().__post_init__()
+        self.rewards.joint_torques_l2.weight = -2.5e-5
+
+
+@configclass
+class HybridV4Scan(HybridV4Base):
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.height_scanner = RayCasterCfg(
+            prim_path="{ENV_REGEX_NS}/Robot/base_link",
+            offset=RayCasterCfg.OffsetCfg(pos=(0., 0., 20.)),
+            ray_alignment="yaw",
+            pattern_cfg=patterns.GridPatternCfg(resolution=0.1, size=[1.6, 1.0]),
+            mesh_prim_paths=[self.scene.terrain.prim_path],
+            update_period=self.decimation * self.sim.dt,
+        )
+        self.observations.critic_scan = CriticScanGroup()
+
+
+@configclass
+class HybridV4ScanPlay(HybridV4Scan):
+    def __post_init__(self):
+        super().__post_init__()
+        _configure_play(self, (0.4, 0.6))
+        self.scene.terrain.terrain_generator.curriculum = True
