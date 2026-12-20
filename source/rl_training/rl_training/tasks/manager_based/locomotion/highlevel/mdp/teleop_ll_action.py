@@ -99,6 +99,8 @@ class TeleopLLAction(LowLevelPolicyActionBase):
             max(1, int(round(ik_period / physics_dt))) if ik_period > 0.0 else 1
         )
         self._ik_apply_counter = 0
+        self._arm_joint_target = None
+        self._arm_handoff_boundary = None
 
         # ---- IK 对比门控：绝对 7D 目标 vs 每步相对 6D 增量 ----
         self._relative_ik = bool(getattr(self.cfg, "relative_ik_commands", False))
@@ -206,6 +208,7 @@ class TeleopLLAction(LowLevelPolicyActionBase):
 
         # EE 基准（body 系位置 + 四元数）
         self._capture_default_ee_pose(env_ids)
+        self._arm_handoff_boundary = None
 
         # 机身基准：height 与 WBC 奖励同约定（相对足端高度），pitch/roll 取 root 欧拉角。
         # 足端 body 正则与轮半径由 cfg 提供（M20 = .*wheel / 0.09，AS2W = .*_foot / 0.0774）。
@@ -297,6 +300,22 @@ class TeleopLLAction(LowLevelPolicyActionBase):
             self._clamp_range(ee_pos_b_raw[:, 1], r.ee_pos_y[0], r.ee_pos_y[1]),
             torch.clamp(ee_pos_b_raw[:, 2], min=ee_z_lo, max=ee_z_hi),
         ], dim=-1)  # (N, 3) 对结果 clamp，保证真正意义上的工作空间限制
+        # A joint-space return may be interrupted outside the Cartesian
+        # envelope. Permit holding that measured boundary and retreating
+        # toward the normal limits, but never command further outside it.
+        if self._arm_handoff_boundary is not None:
+            lower = torch.stack((torch.full_like(ee_z_lo, r.ee_pos_x[0]),
+                                 torch.full_like(ee_z_lo, r.ee_pos_y[0]), ee_z_lo), dim=-1)
+            upper = torch.stack((torch.full_like(ee_z_hi, r.ee_pos_x[1]),
+                                 torch.full_like(ee_z_hi, r.ee_pos_y[1]), ee_z_hi), dim=-1)
+            boundary = self._arm_handoff_boundary
+            lo = torch.where(torch.isfinite(boundary), torch.minimum(lower, boundary), lower)
+            hi = torch.where(torch.isfinite(boundary), torch.maximum(upper, boundary), upper)
+            ee_pos_b = torch.clamp(ee_pos_b_raw, min=lo, max=hi)
+            outside = (ee_pos_b < lower) | (ee_pos_b > upper)
+            self._arm_handoff_boundary = (
+                torch.where(outside, ee_pos_b, float("nan")) if bool(outside.any()) else None
+            )
         self._ll_command[:, 3:6] = ee_pos_b
 
         # ── 3. EE 姿态：旋转向量 -> 四元数增量（不经过欧拉角，无万向锁）──
@@ -378,8 +397,27 @@ class TeleopLLAction(LowLevelPolicyActionBase):
             self._capture_default_ee_pose(ids)
             self._reset_default_body_pose(ids)
         self._ik_apply_counter = 0
+        self._arm_joint_target = None
+        self._arm_handoff_boundary = None
+
+    def preserve_arm_handoff_position(self):
+        """Keep the measured EE on the first Cartesian tick after joint control."""
+        self._arm_handoff_boundary = self._default_ee_pos_b.clone()
+
+    def set_arm_joint_target(self, target: torch.Tensor | None) -> None:
+        """Temporarily replace Cartesian IK by a joint-space target in IK joint order."""
+        self._arm_joint_target = target
+
+    def apply_actions(self):
+        super().apply_actions()
+        if self._arm_joint_target is not None:
+            self.robot.set_joint_position_target(
+                self._arm_joint_target, joint_ids=self._ee_ik_action_term._joint_ids,
+            )
 
     def _should_apply_ik(self) -> bool:
+        if self._arm_joint_target is not None:
+            return False
         if self._ik_update_decimation <= 1:
             return True
         should_apply = self._ik_apply_counter % self._ik_update_decimation == 0

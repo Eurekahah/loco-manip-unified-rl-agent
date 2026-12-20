@@ -1,10 +1,12 @@
 # Quest 3S 遥操视觉回传实施计划
 
-2026-12-18 · 交给实现模型 · 此文是计划，新增的文件名、命令行选项和端口均为建议。
+2026-12-18 · 原始实施计划与 2026-12-19 首轮视觉回传记录。
+
+当前 H85D435 Quest 3S 启动命令、按键、模拟夹爪、收臂、Carry 及最新性能结果统一维护于 [H85D435 VR 遥操使用与实现说明](h85d435_quest3s_teleop_zh.md)。下文保留原设计及历史测试条件。
 
 ## 1. 工作范围和现状
 
-在 `/home/zyp/loco-manip-unified-rl-agent` 的 **`feat/xlevr-panorama-hand-displays`** 分支实施。该分支已从 `codex/as2w-piperx-supermimic-scratch` 的 `cf3d401` 创建。当前工作目录 `/home/zyp/isaaclab230-dev` 只有容器启动脚本。先看 `git status -sb`。原有 10 个修改和 9 个未跟踪文件涉及 SuperMimic 及训练记录，保留原状，按文件暂存自己的改动。不要重置、清理或提交其他工作。
+原始视觉回传工作在 `feat/xlevr-panorama-hand-displays` 分支实施，基线为 `cf3d401`。
 
 用户已确定以下体验。
 

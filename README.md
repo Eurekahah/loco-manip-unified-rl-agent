@@ -21,6 +21,11 @@ We've released the following tutorials for training and deploying a reinforcemen
 
 > [!NOTE]
 > If you want to deploy policies in mujoco or real robots, please use the corresponding deploy repo in [Deep Robotics Github Center](https://github.com/DeepRoboticsLab).
+## Teleoperation
+
+- [H85D435 + Quest 3S USB VR teleoperation guide (Chinese)](docs/h85d435_quest3s_teleop_zh.md)
+- [General keyboard/VR controls and task checklist (Chinese)](docs/teleop_checklist_zh.md)
+
 ## Contribution 
 
 Everyone is welcome to contribute to this repo. If you discover a bug or optimize our training config, just submit a pull request and we will look into it.

@@ -60,6 +60,7 @@ AFRAME.registerComponent('robot-displays', {
     this.generation = 0;
     this.focus = 0;
     this.heldSince = null;
+    this.focusUntil = -Infinity;
     this.calibrated = false;
     this.enter = () => {
       if (this.el.is('ar-mode')) return;
@@ -164,6 +165,23 @@ AFRAME.registerComponent('robot-displays', {
     this.lastFrame = -Infinity;
     this.focus = 0;
     this.heldSince = null;
+    this.focusUntil = -Infinity;
+  },
+  focusTarget(grip, time, available) {
+    if (!available) {
+      this.heldSince = null;
+      this.focusUntil = -Infinity;
+      return 0;
+    }
+    if (grip) {
+      if (this.heldSince === null) this.heldSince = time;
+      if (time - this.heldSince >= 120 || time < this.focusUntil) this.focusUntil = time + 1000;
+    } else if (this.heldSince !== null) {
+      // Count the full second from release, not the last rendered held frame.
+      if (time < this.focusUntil) this.focusUntil = time + 1000;
+      this.heldSince = null;
+    }
+    return time < this.focusUntil ? 1 : 0;
   },
   tick(time, delta) {
     if (!this.group.visible) return;
@@ -201,20 +219,23 @@ AFRAME.registerComponent('robot-displays', {
       }
       this.overviewStickPressed = pressed;
       this.overview.visible = live && this.overviewEnabled;
-      if (this.overview.visible) {
-        this.overview.position.copy(new THREE.Vector3(0.35, 0.34, -1.15).applyQuaternion(headRotation).add(head));
-        this.overview.lookAt(head);
-      }
+      this.overview.position.copy(new THREE.Vector3(0.35, 0.34, -1.15).applyQuaternion(headRotation).add(head));
+      this.overview.lookAt(head);
     }
     const control = this.el.components['controller-updater'];
-    const grip = live && session.visibilityState === 'visible' && rightSource && control?.websocket?.readyState === WebSocket.OPEN && this.config.focus && rightSource.gamepad?.buttons[1]?.pressed;
-    if (!grip) this.heldSince = null;
-    else if (this.heldSince === null) this.heldSince = time;
-    const target = grip && time - this.heldSince >= 120 ? 1 : 0;
+    const grip = live && session.visibilityState === 'visible' && rightSource && control?.websocket?.readyState === WebSocket.OPEN && (this.config.focus || this.config.manipulation) && rightSource.gamepad?.buttons[1]?.pressed;
+    const target = this.focusTarget(grip, time, live && session.visibilityState === 'visible');
     this.focus = THREE.MathUtils.lerp(this.focus, target, Math.min(1, delta / 150));
     if (this.right.visible) {
       const near = head.clone().addScaledVector(forward, 0.8);
       near.y -= 0.12;
+      if (this.config.manipulation && this.overview) {
+        near.copy(new THREE.Vector3(-0.23, -0.10, -0.85).applyQuaternion(headRotation).add(head));
+        if (target || this.focus > 0.01) this.overview.visible = live;
+        const side = new THREE.Vector3(0.28, -0.10, -0.85).applyQuaternion(headRotation).add(head);
+        this.overview.position.lerp(side, this.focus);
+        this.overview.lookAt(head);
+      }
       this.right.position.lerp(near, this.focus);
       this.right.lookAt(head.x, this.right.position.y, head.z);
       this.right.scale.setScalar(1 + 1.25 * this.focus);

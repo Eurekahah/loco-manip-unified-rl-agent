@@ -292,3 +292,61 @@ class ClutchOffset:
 
     def _clipped(self, v) -> np.ndarray:
         return v if self.limit is None else np.clip(v, -self.limit, self.limit)
+
+
+class GripTripleClick:
+    """Recognize three short, nearly stationary grip clicks using receive timestamps."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.pressed = False
+        self.press_time = None
+        self.first_time = None
+        self.release_time = None
+        self.origin = None
+        self.quaternion = None
+        self.count = 0
+        self.cooldown_until = 0.0
+
+    def update(self, pressed, now, position, quaternion):
+        position = np.asarray(position, dtype=float)
+        quaternion = np.asarray(quaternion, dtype=float)
+        if position.shape != (3,) or quaternion.shape != (4,):
+            return False
+        norm = np.linalg.norm(quaternion)
+        if not np.isfinite(position).all() or not np.isfinite(norm) or norm < 1e-8:
+            self.reset()
+            return False
+        quaternion = quaternion / norm
+        if now < self.cooldown_until:
+            self.pressed = pressed
+            return False
+        if self.first_time is not None:
+            moved = np.linalg.norm(position - self.origin) > 0.035
+            rotated = abs(np.dot(quaternion, self.quaternion)) < np.cos(np.deg2rad(15) / 2)
+            expired = now - self.first_time > 0.9
+            held_too_long = self.press_time is not None and now - self.press_time > 0.25
+            gap = not self.pressed and self.release_time is not None and now - self.release_time > 0.35
+            if moved or rotated or expired or held_too_long or gap:
+                # A held grip invalidated by movement cannot start a new click
+                # until it has actually been released.
+                self.count = 0
+                self.first_time = self.press_time = self.release_time = None
+        if pressed and not self.pressed:
+            if self.count == 0:
+                self.first_time = now
+                self.origin = position.copy()
+                self.quaternion = quaternion.copy()
+            self.press_time = now
+        elif not pressed and self.pressed and self.press_time is not None:
+            self.count += 1
+            self.press_time = None
+            self.release_time = now
+            if self.count == 3:
+                self.reset()
+                self.cooldown_until = now + 1.5
+                return True
+        self.pressed = pressed
+        return False

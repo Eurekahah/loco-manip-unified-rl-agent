@@ -1,5 +1,7 @@
 # Fast Teleop / Fast 数采与热路径 profiling
 
+H85D435 + Quest 3S 最新多相机实时性记录见 [VR 遥操指南的性能章节](h85d435_quest3s_teleop_zh.md#4-性能与验证结果)。VR 入口通过 `last_step_rendered` 及 `before_render` 回调仅在实际渲染步更新第三相机、读取图像与发布 HUD。
+
 训练环境继续使用完整的 `ManagerBasedRLEnv.step()`。遥操和数采默认使用 Fast 路径；
 需要对照 manager 路径时传 `--no-fast-teleop` 或 `--no-fast-stepping`。Fast 路径复用
 现有 robot、scene、action manager、低层策略和 history。

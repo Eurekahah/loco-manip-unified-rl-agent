@@ -16,6 +16,9 @@ Right controller : hand pose  → arm end-effector 6-DOF offset from calibration
 Button bindings
 ---------------
 Right B  → Start control + calibrate both controllers
+Right A  → Optional arm mode callback
+Left stick click → Optional gripper hold callback
+Right grip triple-click / next press → Optional arm home / cancel callbacks
 Left  X  → Reset / fail   (calls "R" callback)
 Left  Y  → Reset / success (calls "N" callback)
 
@@ -26,7 +29,7 @@ np.ndarray of shape (13,):
      arm_dx, arm_dy, arm_dz,              # indices 3-5  arm Cartesian offset (m)
      arm_dr, arm_dp, arm_dy,              # indices 6-8  arm rotation-vector offset (rad)
      delta_h, delta_pitch, delta_roll,    # indices 9-11 body pose offset
-     arm_gripper]                         # index   12    +1 open / -1 closed
+     arm_gripper]                         # index   12    binary +/-1 or analog travel [0,1]
 """
 
 from __future__ import annotations
@@ -51,6 +54,7 @@ from isaaclab.devices import DeviceBase, DeviceCfg
 
 from rl_training.devices.vr_signal_shaping import (
     ClutchOffset,
+    GripTripleClick,
     SlewRateLimiter,
     shape_stick,
 )
@@ -125,6 +129,7 @@ class VRLocoManipTeleop(DeviceBase):
             )
 
         self._cfg = cfg
+        self.analog_gripper = cfg.analog_gripper
 
         # ---- sensitivity ----
         self.v_x_sensitivity     = cfg.v_x_sensitivity
@@ -171,6 +176,10 @@ class VRLocoManipTeleop(DeviceBase):
 
         # 每只手握持键状态（来自 XLeVR goal.metadata["grip_active"]）
         self._grip = {"left": False, "right": False}
+        self._home_gesture = GripTripleClick()
+        self.arm_home_active = False
+        self._focus_until = -float("inf")
+        self._focus_pressed_at = None
 
         # ---- state flags ----
         self._started      = False
@@ -250,12 +259,20 @@ class VRLocoManipTeleop(DeviceBase):
         msg += "\tHand roll  Δ → body roll\n"
         msg += "\t--- Right controller ---\n"
         msg += "\t6-DOF pose Δ → arm end-effector Cartesian + rotation delta\n"
-        msg += "\tTrigger [0-1] → gripper open/close"
+        if self.analog_gripper:
+            msg += "\tTrigger [0-1] → open at rest, increasing closing force ceiling"
+        else:
+            msg += "\tTrigger → hold to open, release to close"
         return msg
 
     def reset(self):
         """Reset all buffers and VR origins."""
         self._command[:] = 0.0
+        self._grip = {"left": False, "right": False}
+        self._home_gesture.reset()
+        self.arm_home_active = False
+        self._focus_until = -float("inf")
+        self._focus_pressed_at = None
         self._stick_target[:] = 0.0
         self._chassis_slew.reset()
         self._reset_arm_state()
@@ -275,11 +292,37 @@ class VRLocoManipTeleop(DeviceBase):
         self._arm_rot_clutch.reset()
         self._body_clutch.reset()
 
+    @property
+    def right_focus_active(self) -> bool:
+        return time.monotonic() < self._focus_until
+
+    def finish_arm_home(self):
+        """Re-anchor both hands on their next pose packet, even with grip held."""
+        self.arm_home_active = False
+        self._home_gesture.reset()
+        self._home_gesture.pressed = self._grip["right"]
+        self._reset_arm_state()
+        self._command[:12] = 0.0
+        self._stick_target[:] = 0.0
+        self._chassis_slew.reset()
+        self._body_height_offset = 0.0
+        self._body_last_packet_time = None
+        self._body_dt = 0.0
+        for hand in ("left", "right"):
+            self._vr_origin[hand] = {"pos": None, "rot": None}
+            self._calibration_triggered[hand] = True
+
+    def notify_arm_home(self, status: str) -> None:
+        if self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(self._vr_server.send_arm_home_status(status), self._loop)
+
     def add_callback(self, key: str, func: Callable):
         """Register a zero-argument callable for a named event key.
 
         Supported keys: ``"S"`` (start control + recalibrate),
-        ``"R"`` (reset/fail), ``"N"`` (reset/success).
+        ``"R"`` (reset/fail), ``"N"`` (reset/success), ``"A"`` (arm mode),
+        ``"H"`` (gripper hold), ``"HOME"`` (triple grip click), and
+        ``"HOME_CANCEL"`` (new grip press during arm return).
         """
         self._additional_callbacks[key] = func
 
@@ -370,6 +413,7 @@ class VRLocoManipTeleop(DeviceBase):
             now = time.time()
             setattr(goal, "_vr_read_wall", now)
 
+            previous_grip = grip_state.get(goal.arm, False)
             if goal.metadata:
                 if "grip_active" in goal.metadata:
                     grip_state[goal.arm] = bool(goal.metadata["grip_active"])
@@ -380,6 +424,31 @@ class VRLocoManipTeleop(DeviceBase):
             # --- buttons ---
             if goal.metadata and "buttons" in goal.metadata:
                 self._check_buttons(goal.metadata["buttons"], goal.metadata.get("hand", goal.arm))
+            if goal.arm == "right":
+                metadata = goal.metadata or {}
+                stamp = float(metadata.get("server_recv_monotonic") or time.monotonic())
+                if grip_state.get("right", False):
+                    if self._focus_pressed_at is None:
+                        self._focus_pressed_at = stamp
+                    if stamp - self._focus_pressed_at >= 0.12 or stamp < self._focus_until:
+                        self._focus_until = stamp + 1.0
+                else:
+                    if previous_grip and stamp < self._focus_until:
+                        # Preserve the close-up until one second after release.
+                        self._focus_until = stamp + 1.0
+                    self._focus_pressed_at = None
+                if (self.arm_home_active and grip_state.get("right", False)
+                        and not previous_grip and "HOME_CANCEL" in self._additional_callbacks):
+                    self._additional_callbacks["HOME_CANCEL"]()
+                if (self._started and not self.arm_home_active and "HOME" in self._additional_callbacks
+                        and goal.target_position is not None):
+                    quat = metadata.get("quaternion") or {}
+                    if all(k in quat for k in ("x", "y", "z", "w")):
+                        if self._home_gesture.update(
+                            grip_state.get("right", False), stamp, goal.target_position,
+                            [quat[k] for k in ("x", "y", "z", "w")],
+                        ):
+                            self._additional_callbacks["HOME"]()
 
         # 同一只手、同一握持状态只保留最后一个位姿；握持状态切换时保留切换前最后一帧，
         # 这样松开 grip 时离合仍能冻结在最后位置。
@@ -436,7 +505,8 @@ class VRLocoManipTeleop(DeviceBase):
             self._vr_origin[hand]["rot"] = r_sim
             self._calibration_triggered[hand] = False
             if hand == "right":
-                self._reset_arm_state()
+                self._arm_pos_clutch.reset()
+                self._arm_rot_clutch.reset()
             else:
                 self._body_clutch.reset()
 
@@ -501,7 +571,10 @@ class VRLocoManipTeleop(DeviceBase):
         self._command[6:9] = rot * self.arm_rot_sensitivity
 
         # --- gripper ---
-        self._command[12] = 1.0 if trigger > 0.5 else -1.0
+        if getattr(self, "analog_gripper", False):
+            self._command[12] = float(np.clip(trigger, 0.0, 1.0))
+        else:
+            self._command[12] = 1.0 if trigger > 0.5 else -1.0
 
     def _update_yaw_from_thumbstick(self, goal):
         """Map right thumbstick left/right axis to chassis yaw rate (wz)."""
@@ -608,6 +681,7 @@ class VRLocoManipTeleop(DeviceBase):
             elif is_left:
                 if k == "a": self._edge_button("left_x", bool(pressed))
                 elif k == "b": self._edge_button("left_y", bool(pressed))
+                elif k == "thumbstick": self._edge_button("left_hold", bool(pressed))
 
     def _edge_button(self, uid: str, pressed: bool):
         was = self._last_buttons.get(uid, False)
@@ -617,8 +691,11 @@ class VRLocoManipTeleop(DeviceBase):
         self._last_buttons[uid] = pressed
 
     def _on_button_press(self, btn: str, hand: str):
+        if self.arm_home_active and btn in ("a", "b", "hold"):
+            return
         if btn == "b":
             print("🟢 [VR] Button B → START + Calibrate")
+            self._home_gesture.reset()
             self._started           = True
             self._reset_state       = False
             # 重新标定：清空命令缓冲与扳机高度积分，避免旧偏移残留到新标定
@@ -628,6 +705,14 @@ class VRLocoManipTeleop(DeviceBase):
             self._calibration_triggered["right"] = True
             if "S" in self._additional_callbacks:
                 self._additional_callbacks["S"]()
+
+        elif btn == "a" and self._started:
+            if "A" in self._additional_callbacks:
+                self._additional_callbacks["A"]()
+
+        elif btn == "hold" and self._started:
+            if "H" in self._additional_callbacks:
+                self._additional_callbacks["H"]()
 
         elif btn == "x":
             print("🔴 [VR] Button X → RESET (Fail)")
@@ -664,6 +749,7 @@ class VRLocoManipTeleop(DeviceBase):
             "transport": self._cfg.vr_transport,
             "layout": self._cfg.vr_layout,
             "overview": self._cfg.vr_overview,
+            "manipulation": self._cfg.analog_gripper,
         }
         httpd = http.server.ThreadingHTTPServer(
             (self._xlevr_cfg.host_ip, self._xlevr_cfg.https_port), handler
@@ -804,6 +890,7 @@ class VRLocoManipTeleopCfg(DeviceCfg):
     delta before it is written into the command vector.
     """
 
+    analog_gripper: bool = False
     vr_transport: str = "auto"
     vr_display: bool = False
     vr_wrist_focus: str = "off"

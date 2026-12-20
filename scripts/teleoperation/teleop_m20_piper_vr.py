@@ -107,6 +107,14 @@ parser.add_argument("--vr-overview-offset", type=float, nargs=3, default=(0.35, 
 parser.add_argument("--vr-overview-target", type=float, nargs=3, default=(0.55, 0.0, 0.05),
                     metavar=("X", "Y", "Z"), help="External camera look-at target relative to robot root, metres.")
 parser.add_argument("--vr-wrist-focus", choices=("off", "hold"), default="off")
+parser.add_argument("--vr-carry", action=argparse.BooleanOptionalAction, default=True,
+                    help="Automatically enter IMU attitude compensation on gripper hold.")
+parser.add_argument("--vr-carry-gain", type=float, default=1.0,
+                    help="Fraction of estimated tilt disturbance compensated by Carry (0..1).")
+parser.add_argument("--vr-carry-tau", type=float, default=0.35,
+                    help="Carry roll/pitch reference low-pass time constant (simulation seconds).")
+parser.add_argument("--vr-sim-slip", action="store_true",
+                    help="Optional simulation-only slip diagnostic using object ground truth.")
 parser.add_argument("--vr-transport", choices=("auto", "webrtc", "webcodecs"), default="auto")
 parser.add_argument("--follow-chest-camera", action="store_true", help=argparse.SUPPRESS)
 # 兼容旧启动命令：这三项现在已经是默认行为，保留为无操作开关，避免旧命令报错。
@@ -126,6 +134,10 @@ if args.max_steps < 0:
     parser.error("--max-steps must be >= 0")
 if args.fast_render_hz <= 0.0:
     parser.error("--fast-render-hz must be > 0")
+if not 0.0 <= args.vr_carry_gain <= 1.0:
+    parser.error("--vr-carry-gain must be in [0,1]")
+if args.vr_carry_tau <= 0.0:
+    parser.error("--vr-carry-tau must be positive")
 if args.ik_update_period < 0.0:
     parser.error("--ik-update-period must be >= 0")
 if args.fast_robot_hot_period <= 0.0:
@@ -326,6 +338,16 @@ def main():
     term_cfg.low_level_ee_actions.controller.use_relative_mode = bool(args.relative_ik)
     term_cfg.low_level_ee_actions.debug_vis = False
     term_cfg.ik_update_period_s = args.ik_update_period
+    h85 = "H85D435" in args.task
+    if h85:
+        import tempfile
+        from h85_arm_home import ArmHome, configure_home_safety
+        from h85_teleop import GraspFeedback, ManipulationReference, configure_h85
+
+        asset_directory = tempfile.TemporaryDirectory(prefix="h85-vr-")
+        urdf_path = env_cfg.scene.robot.spawn.asset_path
+        configure_h85(env_cfg, asset_directory.name)
+        configure_home_safety(env_cfg)
     env = gym.make(args.task, cfg=env_cfg).unwrapped
     # 保险：关闭 Manager 级 debug 订阅，覆盖 command/action term 自己创建的 marker。
     env.command_manager.set_debug_vis(False)
@@ -343,6 +365,13 @@ def main():
     # 拿到执行端 action term，用于 B 键标定时重锚基准
     action_term = env.action_manager.get_term("pre_trained_pick_action")
 
+    reference = (
+        ManipulationReference(
+            env, action_term, carry_enabled=args.vr_carry,
+            carry_tau=args.vr_carry_tau, carry_gain=args.vr_carry_gain,
+        ) if h85 else None
+    )
+    feedback = GraspFeedback(env, track_slip=args.vr_sim_slip) if h85 else None
     camera_rig = _TeleopCameraRig(env, camera_view)
     fisheye_display = TeleopFisheyeDisplay(
         fisheye_spec,
@@ -386,6 +415,8 @@ def main():
         import atexit
         atexit.register(publisher.close)
     device_cfg = VRLocoManipTeleopCfg(
+        analog_gripper=h85,
+        v_x_sensitivity=1.0 if h85 else 5.0,
         vr_display=args.vr_display,
         vr_transport=args.vr_transport,
         vr_wrist_focus=args.vr_wrist_focus,
@@ -401,6 +432,7 @@ def main():
         f"camera_view={camera_view}"
     )
     teleop_interface = VRLocoManipTeleop(device_cfg)
+    arm_home = ArmHome(env, action_term, reference, feedback, teleop_interface, urdf_path) if h85 else None
     detailed_profiler = None
     fast_stepper = None
     if args.profile_detailed:
@@ -429,6 +461,8 @@ def main():
     def request_reset() -> None:
         nonlocal should_reset
         should_reset = True
+        if arm_home is not None:
+            arm_home.reset()
         print("[Teleop] Reset requested — will execute on next step")
 
     def start_teleoperation() -> None:
@@ -443,6 +477,8 @@ def main():
 
     def request_recalibrate() -> None:
         action_term.recalibrate()
+        if reference is not None:
+            reference.reset()
         print("[Teleop] Action-term reference recalibrated to current robot pose")
 
     # 左 X / 左 Y → 重置环境（VRLocoManipTeleop 内部已 reset 命令向量，此处额外 reset env + 重锚基准）
@@ -450,6 +486,11 @@ def main():
     teleop_interface.add_callback("N", request_reset)
     # 右 B → 开始控制 + 重新标定（重锚执行端基准到机器人当前位姿）
     teleop_interface.add_callback("S", request_recalibrate)
+    if reference is not None:
+        teleop_interface.add_callback("A", reference.cycle)
+        teleop_interface.add_callback("H", feedback.toggle_hold)
+        teleop_interface.add_callback("HOME", arm_home.request)
+        teleop_interface.add_callback("HOME_CANCEL", arm_home.request_cancel)
 
     print("\n" + "=" * 56)
     print("  VR 遥操作控制说明（底盘 + 机身姿态 + 机械臂 + 夹爪）")
@@ -466,7 +507,14 @@ def main():
     print("  右手位置偏移    EE 位置（x/y/z）")
     print("  右手旋转偏移    EE 姿态（roll/pitch/yaw）")
     print("  ── 夹爪 ──────────────────────────────────────────")
-    print("  右手扳机        按住开爪，松开合爪")
+    print("  右手扳机        松开张开，按下夹紧，行程控制力上限" if h85 else "  右手扳机        按住开爪，松开合爪")
+    if h85:
+        print("  左摇杆按下      保持夹持并进入 CARRY / 解除保持" if args.vr_carry else
+              "  左摇杆按下      双指接触后保持夹持 / 解除保持")
+        print("  右 A            普通 1x / 世界 0.5x / 世界 XYZ 0.3x")
+        if args.vr_carry:
+            print("                  保持夹持时可进入 CARRY，按 A 切回精细操作")
+        print("  右离合快速三击   自动收臂，再按离合可中断")
     print("  ── 全局 ──────────────────────────────────────────")
     print("  右 B           开始控制 + 重新标定")
     print("  左 X / 左 Y    重置环境 + 命令清零")
@@ -482,11 +530,23 @@ def main():
             robot = env.scene["robot"]
             root = robot.data.root_pos_w
             yaw = yaw_quat(robot.data.root_quat_w)
+            if reference is not None and (reference.world_locked or teleop_interface.right_focus_active):
+                ee = robot.data.body_pos_w[:, action_term._ee_body_idx]
+                q = robot.data.body_quat_w[:, action_term._ee_body_idx]
+                center = ee + quat_apply(q, reference.tcp)
+                eye = torch.tensor([0.35, -0.40, 0.22], device=env.device).expand(args.num_envs, -1)
+                overview_camera.set_world_poses_from_view(center + quat_apply(yaw, eye), center)
+                return
             overview_camera.set_world_poses_from_view(
                 root + quat_apply(yaw, overview_eye),
                 root + quat_apply(yaw, overview_target),
             )
 
+    def update_overview_for_render():
+        with profiler.measure("vr_overview_pose_ms"):
+            update_overview_pose()
+
+    before_render = update_overview_for_render if overview_enabled else None
     env.reset()
     if overview_enabled:
         update_overview_pose()
@@ -504,9 +564,25 @@ def main():
                 #          Δbh, Δbp, Δbr, gripper]
                 cmd13: np.ndarray = teleop_interface.advance()   # (13,)
 
-                if overview_enabled:
-                    with profiler.measure("vr_overview_pose_ms"):
+                if should_reset:
+                    env.reset()
+                    if publisher is not None:
+                        publisher.reset()
+                        fisheye_display.invalidate_stream_frames()
+                    teleop_interface.reset()
+                    action_term.recalibrate()
+                    if reference is not None:
+                        reference.reset()
+                        feedback.reset()
+                        arm_home.reset()
+                    if overview_enabled:
                         update_overview_pose()
+                    should_reset = False
+                    print("[Teleop] Environment reset complete")
+                    continue
+
+                if overview_enabled and (fast_stepper is None or not teleoperation_active):
+                    update_overview_for_render()
                 if teleoperation_active:
                     actions = (
                         torch.tensor(cmd13, dtype=torch.float32, device=env.device)
@@ -514,39 +590,38 @@ def main():
                         .expand(args.num_envs, -1)
                         .clone()
                     )   # (num_envs, 13)
-                    # print(
-                    #     f"[Teleop] chassis=({cmd13[0]:.2f},{cmd13[1]:.2f},{cmd13[2]:.2f}) "
-                    #     f"ee_pos=({cmd13[3]:.3f},{cmd13[4]:.3f},{cmd13[5]:.3f}) "
-                    #     f"ee_orn=({cmd13[6]:.3f},{cmd13[7]:.3f},{cmd13[8]:.3f}) "
-                    #     f"body=({cmd13[9]:.3f},{cmd13[10]:.3f},{cmd13[11]:.3f}) "
-                    #     f"grip={int(cmd13[12])}"
-                    # )
+                    if arm_home is not None:
+                        if not (arm_home.active or arm_home.requested):
+                            reference.sync_hold(feedback.gripper.held_travel is not None)
+                        actions = arm_home.prepare(actions)
                     with profiler.measure("env_step_ms"):
                         if fast_stepper is not None:
-                            fast_stepper.step(actions)
+                            fast_stepper.step(actions, before_render=before_render)
                         else:
                             env.step(actions)
                 else:
                     with profiler.measure("env_step_ms"):
                         env.sim.render()
 
-                fisheye_display.update(env)
-                if publisher is not None:
-                    with profiler.measure("vr_publish_ms"):
-                        publisher.publish(fisheye_display.stream_snapshot())
+                if feedback is not None:
+                    feedback.update()
+                    arm_home.after_step()
+                # Camera.data lazily pulls render buffers. Only process a new
+                # rendered scene in the fast path, avoiding duplicate capture,
+                # reprojection and HUD work on physics-only steps.
+                if fast_stepper is None or not teleoperation_active or fast_stepper.last_step_rendered:
+                    fisheye_display.update(env)
+                    if publisher is not None:
+                        with profiler.measure("vr_publish_ms"):
+                            snapshot = fisheye_display.stream_snapshot()
+                            if feedback is not None:
+                                snapshot = feedback.overlay(
+                                    snapshot, reference.mode, action_term, arm_home,
+                                    carry_correction=reference.carry.correction,
+                                )
+                            publisher.publish(snapshot)
                 step_count += 1
 
-                if should_reset:
-                    env.reset()
-                    if overview_enabled:
-                        update_overview_pose()
-                    if publisher is not None:
-                        publisher.reset()
-                        fisheye_display.invalidate_stream_frames()
-                    teleop_interface.reset()
-                    action_term.recalibrate()
-                    should_reset = False
-                    print("[Teleop] Environment reset complete")
                 if args.max_steps > 0 and step_count >= args.max_steps:
                     print(f"[Teleop] reached --max-steps={args.max_steps}")
                     break
@@ -564,6 +639,8 @@ def main():
     if detailed_profiler is not None:
         detailed_profiler.uninstall()
     env.close()
+    if h85:
+        asset_directory.cleanup()
     profiler.write(force=True)
     profiler.print_summary()
 

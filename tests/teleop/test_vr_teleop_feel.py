@@ -431,6 +431,25 @@ class TestArmBodyGates(unittest.TestCase):
     def make(self, **cfg):
         return self.m.VRLocoManipTeleop(self.m.VRLocoManipTeleopCfg(**cfg))
 
+    def test_analog_gripper_preserves_trigger_travel(self):
+        dev = self.make(analog_gripper=True)
+        for travel in (0.0, 0.1, 0.4, 0.8, 1.0):
+            dev._update_arm(np.zeros(3), np.zeros(3), travel)
+            self.assertAlmostEqual(dev._command[12], travel)
+
+    def test_manipulation_buttons_only_fire_on_press_edges(self):
+        dev = self.make(analog_gripper=True, v_x_sensitivity=1.0)
+        dev._started = True
+        events = []
+        dev.add_callback("A", lambda: events.append("mode"))
+        dev.add_callback("H", lambda: events.append("hold"))
+        for pressed in (True, True, False, True):
+            dev._check_buttons({"a": pressed}, "right")
+            dev._check_buttons({"thumbstick": pressed}, "left")
+        self.assertEqual(events, ["mode", "hold", "mode", "hold"])
+        dev._update_chassis_from_thumbstick(_Goal(0.0, 0.2))
+        self.assertAlmostEqual(dev._command[0], -0.2)
+
     def test_arm_clutch_gate(self):
         dev = self.make(arm_clutch_enabled=True)
         rot = np.zeros(3)
@@ -486,6 +505,31 @@ class TestArmBodyGates(unittest.TestCase):
         self.assertFalse(dev._grip["right"])
 
 
+class TestGripTripleClick(unittest.TestCase):
+    def test_three_short_stationary_clicks_and_cooldown(self):
+        gesture = shaping.GripTripleClick()
+        position = [0, 0, 0]
+        quat = [0, 0, 0, 1]
+        results = []
+        for stamp, pressed in [(0., True), (.1, False), (.2, True),
+                               (.3, False), (.4, True), (.5, False)]:
+            results.append(gesture.update(pressed, stamp, position, quat))
+        self.assertEqual(results, [False] * 5 + [True])
+        self.assertFalse(gesture.update(True, .6, position, quat))
+        self.assertFalse(gesture.update(False, .7, position, quat))
+
+    def test_long_hold_and_hand_motion_cancel_sequence(self):
+        for invalid_stamp, invalid_pos in ((.4, [0, 0, 0]), (.1, [.08, 0, 0])):
+            gesture = shaping.GripTripleClick()
+            quat = [0, 0, 0, 1]
+            self.assertFalse(gesture.update(True, 0., [0, 0, 0], quat))
+            self.assertFalse(gesture.update(False, invalid_stamp, invalid_pos, quat))
+            for i in range(2):
+                stamp = invalid_stamp + .1 + i * .2
+                self.assertFalse(gesture.update(True, stamp, invalid_pos, quat))
+                self.assertFalse(gesture.update(False, stamp + .1, invalid_pos, quat))
+
+
 class TestQueueCoalescing(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -503,6 +547,72 @@ class TestQueueCoalescing(unittest.TestCase):
             target_position=np.array([x, 0.0, 0.0]),
             metadata={"grip_active": grip},
         )
+
+    def test_home_gesture_preserves_edges_in_coalesced_queue(self):
+        dev = self.make()
+        called = []
+        dev.add_callback("HOME", lambda: called.append(True))
+        dev._process_goal_pose = lambda goal: None
+        for i in range(6):
+            goal = self.goal(0., i % 2 == 0)
+            goal.metadata.update(server_recv_monotonic=10.0 + i * .1,
+                                 quaternion={"x": 0, "y": 0, "z": 0, "w": 1})
+            dev._command_queue.put_nowait(goal)
+        dev._poll_queue()
+        self.assertEqual(called, [True])
+        self.assertEqual(dev._focus_until, -float("inf"))
+
+    def test_focus_grace_is_extended_on_regrip(self):
+        dev = self.make()
+        dev._process_goal_pose = lambda goal: None
+        for stamp, pressed in [(10., True), (10.2, True), (10.3, False),
+                               (11., True), (11.1, False)]:
+            goal = self.goal(0., pressed)
+            goal.metadata["server_recv_monotonic"] = stamp
+            dev._command_queue.put_nowait(goal)
+        dev._poll_queue()
+        self.assertAlmostEqual(dev._focus_until, 12.1)
+
+    def test_home_cancel_only_on_new_grip_press(self):
+        dev = self.make()
+        dev.arm_home_active = True
+        dev._grip["right"] = True
+        dev._process_goal_pose = lambda goal: None
+        called = []
+        dev.add_callback("HOME_CANCEL", lambda: called.append(True))
+        for pressed in (True, True, False, True, True):
+            dev._command_queue.put_nowait(self.goal(0., pressed))
+        dev._poll_queue()
+        self.assertEqual(called, [True])
+
+    def test_home_cancel_edge_in_same_batch_as_triple_click(self):
+        dev = self.make()
+        dev._process_goal_pose = lambda goal: None
+        events = []
+        def request_home():
+            dev.arm_home_active = True
+            events.append("home")
+        dev.add_callback("HOME", request_home)
+        dev.add_callback("HOME_CANCEL", lambda: events.append("cancel"))
+        for i in range(7):
+            goal = self.goal(0., i % 2 == 0)
+            goal.metadata.update(server_recv_monotonic=10.0 + i * .1,
+                                 quaternion={"x": 0, "y": 0, "z": 0, "w": 1})
+            dev._command_queue.put_nowait(goal)
+        dev._poll_queue()
+        self.assertEqual(events, ["home", "cancel"])
+
+    def test_home_completion_reanchors_even_with_grip_held(self):
+        dev = self.make()
+        dev.arm_home_active = True
+        dev._grip["right"] = True
+        dev._command[:] = 0.7
+        dev.finish_arm_home()
+        np.testing.assert_allclose(dev._command[:12], 0.)
+        self.assertEqual(dev._command[12], 0.7)
+        self.assertTrue(dev._calibration_triggered["right"])
+        self.assertTrue(dev._grip["right"])
+        self.assertFalse(dev.arm_home_active)
 
     def test_same_grip_state_keeps_only_latest_pose(self):
         dev = self.make()

@@ -1,5 +1,7 @@
 # M20-Piper 遥操清单（键盘 / VR）
 
+H85D435 + Quest 3S 当前完整使用说明见 [专用 VR 遥操指南](h85d435_quest3s_teleop_zh.md)。
+
 本文面向日常遥操、任务联调和 GUI 冒烟验证。默认命令不再需要重复写分辨率、
 `--num_envs`、鱼眼模式、全景后端或预览窗口开关。
 
@@ -185,6 +187,8 @@ python scripts\teleoperation\teleop_m20_piper_keyboard.py `
 
 ## VR 控制
 
+以下为通用 VR 绑定。H85D435 VR 入口的连续扳机、夹持保持、A 键精细模式、三击收臂及 Carry 操作见 [H85D435 专用指南](h85d435_quest3s_teleop_zh.md#2-手柄操作)。
+
 | 功能 | 操作 |
 |---|---|
 | 前后 / 侧移 | 左摇杆 Y / X |
@@ -349,6 +353,8 @@ conda run --no-capture-output -n env_isaac_lab python scripts\teleoperation\tele
 
 ### H85D435 专用遥操
 
+Quest USB 全景和辅助相机的 headless 启动命令见 [H85D435 专用 VR 指南](h85d435_quest3s_teleop_zh.md#1-启动遥操)。以下 WebRTC 桌面直播命令用于键盘和 GUI 操作。
+
 H85D435 任务使用完整 `AS2W_PiperX_HeadMount_H85D435` 资产、H85D435 命令几何，
 以及当前最优的平地速度/height/pitch attitude 策略。该策略的训练命令范围为
 `vx/vy/wz=[-1,1]`、`height=[0.33,0.45] m`、`pitch=[-0.35,0.35] rad`、`roll=0`。
@@ -427,7 +433,7 @@ docker exec -it \
 | 等效轮半径 | 0.0774 m | 0.09 m |
 | 默认站高 | 0.4466 m | 0.51 m |
 | 低层训练高度区间 | 0.33–0.45 m | 0.33–0.55 m |
-| 夹爪行程 | ±0.05 rad（prismatic） | ±0.035 rad |
+| 夹爪行程 | ±0.05 m（prismatic） | ±0.035 rad |
 | 相机 | 腕部 + 理想双目/四目鱼眼全景 | 前视 / 腕部 / 鱼眼 |
 
 > AS2W 条目指普通中部安装版；HeadMount 任务复用相同的腕部相机修正和尾部

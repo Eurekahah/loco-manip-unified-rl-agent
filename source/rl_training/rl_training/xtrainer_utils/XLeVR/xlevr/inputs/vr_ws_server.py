@@ -129,6 +129,14 @@ class VRWebSocketServer(BaseInputProvider):
         except Exception as e:
             logger.error(f"Failed to start WebSocket server: {e}")
     
+    async def send_arm_home_status(self, status: str):
+        """Send one-shot recovery feedback to control clients, excluding video sockets."""
+        message = json.dumps({"type": "arm_home", "status": status})
+        await asyncio.gather(
+            *(asyncio.wait_for(client.send(message), timeout=0.5) for client in tuple(self.clients)),
+            return_exceptions=True,
+        )
+
     async def stop(self):
         """Stop the WebSocket server."""
         self.is_running = False

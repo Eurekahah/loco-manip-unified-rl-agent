@@ -2,6 +2,8 @@
 
 记录日期：2026-11-10
 
+本文保留 M20 历史测量。H85D435 + Quest 3S 当前性能结果见 [专用 VR 遥操指南](h85d435_quest3s_teleop_zh.md#4-性能与验证结果)。
+
 后续 Fast Teleop 原型、详细 profiling 和 A/B 结果见
 [`teleop_fast_path_zh.md`](teleop_fast_path_zh.md)。
 

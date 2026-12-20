@@ -90,6 +90,7 @@ class FastTeleopStepper:
             raise ValueError("robot_hot_period_s must be positive")
         self.profiler = profiler
         self._last_render = 0.0
+        self.last_step_rendered = False
         self._decimation = int(env.cfg.decimation)
         self._physics_dt = float(env.physics_dt)
         self._robot = env.scene["robot"]
@@ -117,20 +118,21 @@ class FastTeleopStepper:
         if self.profiler is not None:
             self.profiler.record(name, (time.perf_counter() - started) * 1000.0)
 
-    def step(self, action) -> None:
+    def step(self, action, *, before_render=None) -> None:
         self.process_action(action)
-        self.advance()
+        self.advance(before_render=before_render)
 
     def process_action(self, action) -> None:
         started = time.perf_counter()
         self.env.action_manager.process_action(action.to(self.env.device))
         self._measure("fast_action_process_ms", started)
 
-    def advance(self) -> None:
+    def advance(self, *, before_render=None) -> None:
         now = time.perf_counter()
         render_due = now - self._last_render >= 1.0 / self.render_hz
         render_enabled = self.env.sim.has_gui() or self.env.sim.has_rtx_sensors()
         should_render = render_due and render_enabled
+        self.last_step_rendered = should_render
 
         for index in range(self._decimation):
             self.env._sim_step_counter += 1
@@ -169,6 +171,8 @@ class FastTeleopStepper:
             self._measure("fast_sim_step_ms", started)
 
             if should_render and index == self._decimation - 1:
+                if before_render is not None:
+                    before_render()
                 started = time.perf_counter()
                 self.env.sim.render()
                 self._measure("fast_render_ms", started)

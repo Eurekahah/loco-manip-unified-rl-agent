@@ -65,7 +65,35 @@ AFRAME.registerComponent('controller-updater', {
         this.reportVRStatus(false);
       };
       this.websocket.onmessage = (event) => {
-        console.log(`WebSocket message received: ${event.data}`); // Log any messages from server
+        try {
+          const message = JSON.parse(event.data);
+          if (message.type === 'arm_home') {
+            const session = (this.el.sceneEl || this.el).renderer.xr.getSession();
+            const source = Array.from(session?.inputSources || []).find(s => s.handedness === 'right');
+            const gamepad = source?.gamepad;
+            const actuator = gamepad?.hapticActuators?.[0];
+            const pulse = () => {
+              if (typeof actuator?.pulse === 'function') {
+                Promise.resolve(actuator.pulse(0.25, 100)).catch(console.debug);
+              } else if (typeof gamepad?.vibrationActuator?.playEffect === 'function') {
+                gamepad.vibrationActuator.playEffect('dual-rumble', {
+                  duration: 100, strongMagnitude: 0.2, weakMagnitude: 0.25,
+                }).catch(console.debug);
+              }
+            };
+            if (message.status === 'failed') {
+              pulse();
+              setTimeout(pulse, 180);
+              setTimeout(pulse, 360);
+            } else if (['started', 'done', 'cancelled'].includes(message.status)) {
+              pulse();
+            }
+            return;
+          }
+        } catch (error) {
+          console.debug('Control message:', error);
+        }
+        console.log(`WebSocket message received: ${event.data}`);
       };
     } catch (error) {
         console.error(`Failed to create WebSocket connection to ${websocketUrl}:`, error);
@@ -548,6 +576,7 @@ AFRAME.registerComponent('controller-updater', {
         if (this.rightHand && this.rightHand.components && this.rightHand.components['tracked-controls']) {
             const rightGamepad = this.rightHand.components['tracked-controls'].controller?.gamepad;
             if (rightGamepad) {
+                rightController.trigger = rightGamepad.buttons[0]?.value ?? rightController.trigger;
                 // 摇杆
                 rightController.thumbstick = {
                     x: rightGamepad.axes[2] || 0,

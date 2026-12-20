@@ -28,6 +28,7 @@ class _FakeRobot:
     def __init__(self) -> None:
         self.written = 0
         self.updated = 0
+        self.actuators = {}
 
     def write_data_to_sim(self) -> None:
         self.written += 1
@@ -124,3 +125,31 @@ def test_robot_only_write_skips_scene_entity_write() -> None:
 
     assert env.scene.written == 0
     assert env.robot.written == 2
+
+
+def test_camera_capture_gate_reports_only_rendered_steps(monkeypatch) -> None:
+    env = _FakeEnv()
+    env.sim.has_rtx_sensors = lambda: True
+    clock = [1.0]
+    monkeypatch.setattr("scripts.teleoperation.fast_teleop.time.perf_counter", lambda: clock[0])
+    stepper = FastTeleopStepper(env, render_hz=15.0)
+    assert not stepper.last_step_rendered
+
+    hooks = []
+    def before_render():
+        hooks.append(env.sim.rendered)
+    stepper.step(_FakeAction(), before_render=before_render)
+    assert stepper.last_step_rendered
+    assert env.sim.rendered == 1
+    assert hooks == [0]
+
+    clock[0] += 0.02
+    stepper.step(_FakeAction(), before_render=before_render)
+    assert not stepper.last_step_rendered
+    assert env.sim.rendered == 1
+
+    clock[0] += 0.07
+    stepper.step(_FakeAction(), before_render=before_render)
+    assert stepper.last_step_rendered
+    assert env.sim.rendered == 2
+    assert hooks == [0, 1]
